@@ -18,6 +18,8 @@ package proxy
 
 import (
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"testing"
@@ -168,5 +170,75 @@ func TestRoutingTableConcurrentPicksAndWriters(t *testing.T) {
 	}
 	if got := tbl.affinityBindings(); got != sum {
 		t.Fatalf("affinityCount = %d, summed map cardinality = %d (count conservation broken)", got, sum)
+	}
+}
+
+// degradeWarns returns the captured Warns activePool logs when an iTP:Local port
+// fails open under a zero or invalid node podCIDR (routing degraded to Cluster).
+func degradeWarns(h *captureHandler) []slog.Record {
+	var out []slog.Record
+	for _, r := range h.warns() {
+		if r.Message == "internalTrafficPolicy:Local routing degraded to Cluster: node podCIDR is unset/invalid so backend locality is unknown; routing to ALL backends instead of dropping" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// TestFailOpenWarnsOncePerBackendSet pins the warn-once in activePool. Under a zero
+// podCIDR an internalTrafficPolicy: Local port fails open to all backends and logs
+// the degrade Warn exactly once per installed backend set, however many picks race
+// for it. Each round installs a backend set that differs from the one before, which
+// installs a new portState and arms one Warn. It then releases its picks together as
+// goroutines, so they contend for the compare-and-swap on portState.warned. Each
+// round's Warn must name the key and the backend count of the set it fired for. The
+// test does not call t.Parallel: it runs before the package's parallel tests resume,
+// so its picks have free CPUs and overlap.
+//
+// Non-vacuity: replace the compare-and-swap with a Load, then the Warn, then a Store,
+// and a round goes red whenever two picks load false before the first Store; over the
+// rounds that happens in nearly every run on more than one CPU. Make warned a plain
+// bool again, as it was before #89 under the table lock, and -race reports the
+// unsynchronized read and write. On a single CPU the picks rarely overlap, so the
+// count seldom catches the first variant; -race still reports the second.
+func TestFailOpenWarnsOncePerBackendSet(t *testing.T) {
+	key := keyFor("10.43.0.10", 80)
+	tbl := NewRoutingTable(netip.Prefix{}) // locality unknowable: iTP:Local fails open
+	h := &captureHandler{}
+	tbl.log = slog.New(h)
+
+	sets := [][]netv1.Endpoint{
+		{{IP: "100.64.0.5", Port: 8080, Ready: true}, {IP: "100.64.1.5", Port: 8080, Ready: true}},
+		{{IP: "100.64.0.5", Port: 8080, Ready: true}, {IP: "100.64.1.5", Port: 8080, Ready: true}, {IP: "100.64.2.5", Port: 8080, Ready: true}},
+	}
+	const picks, rounds = 64, 16
+	for r := range rounds {
+		eps := sets[r%len(sets)] // differs from the previous round's set
+		tbl.SetEndpointsPolicy(key, eps, trafficLocal, affinityConfig{})
+		before := len(degradeWarns(h))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range picks {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := tbl.Pick(key); err != nil {
+					t.Errorf("Pick under a zero podCIDR = %v, want a backend (fail-open)", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		warns := degradeWarns(h)
+		if got := len(warns) - before; got != 1 {
+			t.Fatalf("round %d, %d picks released together: %d fail-open Warns, want 1", r, picks, got)
+		}
+		last := warns[len(warns)-1]
+		for k, want := range map[string]string{"key": key.String(), "backends": fmt.Sprint(len(eps))} {
+			if v, ok := attr(last, k); !ok || v != want {
+				t.Errorf("round %d: Warn %s = %q (present %v), want %q", r, k, v, ok, want)
+			}
+		}
 	}
 }
