@@ -21,10 +21,12 @@ package dns
 import (
 	"debug/macho"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -129,6 +131,142 @@ func TestShimIsUniversalBinary(t *testing.T) {
 				"dyld hard-terminates a process whose inserted library lacks its arch — "+
 				"hack/build-shim.sh must pass both -arch arm64 and -arch x86_64",
 				filepath.Base(dylib), cpu, arches)
+		}
+	}
+}
+
+const (
+	lcVersionMinMacOSX macho.LoadCmd = 0x24
+	lcBuildVersion     macho.LoadCmd = 0x32
+	platformMacOS      uint32        = 1
+	maxShimMinOSMajor  uint32        = 26
+)
+
+type sliceMinOSRecord struct {
+	slice               string
+	major, minor, patch uint32
+}
+
+func (r sliceMinOSRecord) versionString() string {
+	return fmt.Sprintf("%d.%d.%d", r.major, r.minor, r.patch)
+}
+
+func decodePackedVersion(slice string, v uint32) sliceMinOSRecord {
+	return sliceMinOSRecord{
+		slice: slice,
+		major: v >> 16,
+		minor: (v >> 8) & 0xff,
+		patch: v & 0xff,
+	}
+}
+
+func fileMinOSRecords(t *testing.T, f *macho.File, label string) []sliceMinOSRecord {
+	t.Helper()
+	var out []sliceMinOSRecord
+	for _, l := range f.Loads {
+		raw := l.Raw()
+		if len(raw) < 8 {
+			t.Fatalf("%s: truncated Mach-O load command (%d bytes)", label, len(raw))
+		}
+		cmd := macho.LoadCmd(f.ByteOrder.Uint32(raw[0:4]))
+		switch cmd {
+		case lcBuildVersion:
+			if len(raw) < 24 {
+				t.Fatalf("%s: truncated LC_BUILD_VERSION (%d bytes)", label, len(raw))
+			}
+			if f.ByteOrder.Uint32(raw[8:12]) != platformMacOS {
+				continue
+			}
+			out = append(out, decodePackedVersion(label, f.ByteOrder.Uint32(raw[12:16])))
+		case lcVersionMinMacOSX:
+			if len(raw) < 16 {
+				t.Fatalf("%s: truncated LC_VERSION_MIN_MACOSX (%d bytes)", label, len(raw))
+			}
+			out = append(out, decodePackedVersion(label, f.ByteOrder.Uint32(raw[8:12])))
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("%s: no macOS LC_BUILD_VERSION or LC_VERSION_MIN_MACOSX load command", label)
+	}
+	return out
+}
+
+func machoMinOSRecords(t *testing.T, path string) []sliceMinOSRecord {
+	t.Helper()
+	fat, err := macho.OpenFat(path)
+	if err == nil {
+		defer func() { _ = fat.Close() }()
+		var out []sliceMinOSRecord
+		for _, a := range fat.Arches {
+			label := fmt.Sprintf("%s(subcpu=%#x)", a.Cpu, a.SubCpu)
+			out = append(out, fileMinOSRecords(t, a.File, label)...)
+		}
+		return out
+	}
+	if !errors.Is(err, macho.ErrNotFat) {
+		t.Fatalf("read %s as a fat Mach-O: %v", path, err)
+	}
+	thin, err := macho.Open(path)
+	if err != nil {
+		t.Fatalf("read %s as a Mach-O: %v", path, err)
+	}
+	defer func() { _ = thin.Close() }()
+	return fileMinOSRecords(t, thin, fmt.Sprintf("%s(subcpu=%#x)", thin.Cpu, thin.SubCpu))
+}
+
+func envWithoutDeploymentTarget() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "MACOSX_DEPLOYMENT_TARGET=") || strings.HasPrefix(kv, "K3SM_MACOSX_DEPLOYMENT_TARGET=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env
+}
+
+// TestShimMinOS asserts that every slice produced by hack/build-shim.sh carries
+// a macOS deployment target whose major is <= 26, even when
+// MACOSX_DEPLOYMENT_TARGET=27.0 is set in the ambient environment, so building
+// on a macOS 27+ host never stamps minos 27.0.
+func TestShimMinOS(t *testing.T) {
+	requireX86_64Capable(t)
+
+	root := shimArchRepoRoot(t)
+	script := filepath.Join(root, "hack", "build-shim.sh")
+
+	outDir := t.TempDir()
+	cmd := exec.Command("bash", script, outDir)
+	cmd.Dir = root
+	cmd.Env = append(envWithoutDeploymentTarget(), "MACOSX_DEPLOYMENT_TARGET=27.0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build-shim.sh failed: %v\n%s", err, out)
+	}
+	dylib := filepath.Join(outDir, "libk3sm_getaddrinfo_shim.dylib")
+	records := machoMinOSRecords(t, dylib)
+	if len(records) < 3 {
+		t.Fatalf("expected minos records across at least 3 slices (arm64, arm64e, x86_64), got %d: %+v", len(records), records)
+	}
+	for _, r := range records {
+		if r.major > maxShimMinOSMajor {
+			t.Errorf("slice %s has minos %s > %d; hack/build-shim.sh must pin -mmacosx-version-min=26.0",
+				r.slice, r.versionString(), maxShimMinOSMajor)
+		}
+	}
+
+	// Non-vacuity control: K3SM_MACOSX_DEPLOYMENT_TARGET=27.0 must surface as
+	// major == 27 through the same Mach-O reader.
+	ctrlDir := t.TempDir()
+	ctrl := exec.Command("bash", script, ctrlDir)
+	ctrl.Dir = root
+	ctrl.Env = append(envWithoutDeploymentTarget(), "K3SM_MACOSX_DEPLOYMENT_TARGET=27.0")
+	if out, err := ctrl.CombinedOutput(); err != nil {
+		t.Fatalf("control build-shim.sh failed: %v\n%s", err, out)
+	}
+	ctrlRecords := machoMinOSRecords(t, filepath.Join(ctrlDir, "libk3sm_getaddrinfo_shim.dylib"))
+	for _, r := range ctrlRecords {
+		if r.major != 27 {
+			t.Errorf("control slice %s has minos %s, want major 27", r.slice, r.versionString())
 		}
 	}
 }

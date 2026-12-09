@@ -18,7 +18,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."   # repo root
 
-tests=(TestShimBuildLeavesNoTempDirs TestShimIsUniversalBinary)
+tests=(TestShimBuildLeavesNoTempDirs TestShimIsUniversalBinary TestShimMinOS)
 pkg=./pkg/dns/
 
 if [ "$(uname -s)" != Darwin ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != 1 ]; then
