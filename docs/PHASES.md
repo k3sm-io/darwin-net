@@ -783,11 +783,11 @@ darwin-net product code.
 ### M10 — NetworkPolicy L4 subset ⬜
 **Deliverables**
 - ⬜ A userspace-proxy dst-VIP **allow/deny subset**, documented as a **policy hint on
-  Service-VIP-mediated ingress ONLY — NOT tenant isolation**. **The DNS-to-NetworkPolicy causal link in M10**:
+  Service-VIP-mediated ingress ONLY — NOT tenant isolation**. **Why the policy is limited**:
   once M10 gives each pod its own `/32`, direct pod-IP→pod-IP traffic **bypasses the proxy entirely**
   — M10 removes the **last L4 chokepoint** — so the policy can only enforce on Service-VIP transit.
   Real isolation (shared lo0 + single `_k3sm` uid) routes to the **`vm`** RuntimeClass (M5), not this
-  L4 subset. Depends on `runtimed:M10` + `k3sm:M10` — the causal link only holds once the per-pod
+  L4 subset. Depends on `runtimed:M10` + `k3sm:M10` — the limit only holds once the per-pod
   `/32`s exist.
 
 **Acceptance (exit gate)**
@@ -834,12 +834,12 @@ Service-backend posture (same-node documented ceiling vs a routed bypass of vmne
 which breaks symmetric AllowedIPs, so cross-node never "just works"); the probes/port-forward
 host→guest path; source attribution (closing the proxy's fail-open UNKNOWN path for
 NAT-rewritten guest traffic).
-**Deliverables** — frontmatter `M11…d4`: d1 guest→VIP delivery (possible new `netd` route
+**Deliverables** — four pieces: d1 guest→VIP delivery (possible new `netd` route
 verb — root-helper surface, security-critiqued); d2 the podIP model + consumer matrix
 (EndpointSlices, per-pod DNS A/PTR, downward-API, probe dialing) reconciled to the one authority;
 d3 attribution with a lease-change liveness contract; d4 the network-trust ceiling recorded
 (guest↔guest / guest→LAN segment facts → limitations.md/register, or a pf-filter forward-marker).
-**Acceptance** — frontmatter `M11`: seams unit-proven; every live leg rides
+**Acceptance** — the guest-network deliverable: seams unit-proven; every live leg rides
 `hack/lab/m11.sh` (`K3SM_LAB=1`), never auto-greened.
 
 ## M17 — Direct links (darwin-net slice) 🟡
@@ -856,7 +856,7 @@ k3sm code in the path. `TunnelMSS` stays 1340 for every path; TSO/LRO off on the
 ### M17 — linkenum, linkwatch, the netd link verbs, the mesh's direct routes ✅
 **Cross-repo dep:** `apis:M17` (`EndpointCandidate`/`Endpoints`, the pure `LinkIP(idx, port)`
 over the RFC 3927 reserved /24s).
-**Deliverables** — frontmatter `M17…d5`: d1 `pkg/linkenum`, exec-only enumeration
+**Deliverables** — five pieces: d1 `pkg/linkenum`, exec-only enumeration
 (`system_profiler SPThunderboltDataType -json`, `networksetup -listallhardwareports`,
 `ibv_devices`) behind a swappable interface with representative-fixture canaries, the single
 `HardwarePorts` implementation netd and k3sm call, mapping only by the `Thunderbolt N` port name,
@@ -868,7 +868,7 @@ kernel read-back → `routeReady`), `ConfigureMeshArgs.DirectRoutes` applied all
 reconcile, `os_log` per operation; d4 `pkg/mesh` candidate selection, `RouteSpec{Prefix, Iface,
 Gateway}` with `RTAX_IFA`, the gateway-aware read-back, the 5 s ICMP liveness probe, the endpoint
 re-program on a dead direct path; d5 the named tests.
-**Acceptance** — frontmatter `M17`: `CGO_ENABLED=0 go vet ./... && go test -race ./...` with
+**Acceptance** — the direct-links deliverable: `CGO_ENABLED=0 go vet ./... && go test -race ./...` with
 `TestClientNeverSendsDirectRoutesToOldHelper`, `TestRouteOverrideNeverBlackholes`,
 `TestDirectRouteRequiresPeerRouteReady`, `TestGatewayDerivedFromPeerPodCIDR`,
 `TestOldReaderAcceptsEndpointsField`, `go mod tidy` clean — *method: unit*. `M17`: the kernel
