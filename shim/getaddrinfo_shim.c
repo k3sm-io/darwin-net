@@ -1,15 +1,15 @@
 /*
- * k3sm pod DYLD interpose shim — getaddrinfo(), bind() AND connect().
+ * k3sm pod DYLD interpose shim — getaddrinfo(), bind(), connect() AND sendto().
  *
  * SCOPE BANNER (widened as the bind() discipline, then the connect()
  * source-pinning rung, were added). This file started life as the getaddrinfo
- * interposer and now owns THREE interposes in ONE dylib: the
- * cluster-DNS getaddrinfo() below, the per-pod bind() discipline, and the
- * destination-scoped connect() source pinning — the last two at the bottom of
- * the file, sharing one config and one pthread_once. The loopback rung (a
- * connect() or sendto() to 127.0.0.0/8 or ::1 reaching the pod's OWN listener)
- * rides the same config; sendto() is interposed for it alone. They share nothing else but
- * the __DATA,__interpose table and the environment-configured,
+ * interposer and now owns FOUR interposes in ONE dylib: the
+ * cluster-DNS getaddrinfo() below, the per-pod bind() discipline, the
+ * destination-scoped connect() source pinning, and sendto() — the last three at
+ * the bottom of the file, sharing one config and one pthread_once. The loopback
+ * rung (a connect() or sendto() to 127.0.0.0/8 or ::1 reaching the pod's OWN
+ * listener) rides the same config; sendto() is interposed for that rung alone.
+ * The interposes share nothing else but the __DATA,__interpose table and the environment-configured,
  * transparent-passthrough idiom; each reads its own K3SM_* env and is
  * independently inert when that env is absent. The artifact is still named
  * libk3sm_getaddrinfo_shim.dylib because the name is coupled to the install path
@@ -2194,6 +2194,8 @@ static void k3sm_interconnect_pin_failed(int err) {
  * passed through, so a pod's dial reaches what it reached before this rung:
  *   - a pod listener bound explicitly to 127.0.0.1 (a "localhost only"
  *     server, which the bind rung leaves alone) is still reached through loopback;
+ *   - a v6-only socket dialling ::1 keeps its own loopback, since the pod
+ *     address is v4;
  *   - a host service on 127.0.0.1, and a host wildcard listener, are reached
  *     exactly as before. The rung never makes a host loopback service
  *     reachable that was not, and the Seatbelt per-port denies (rendered as
@@ -2210,7 +2212,7 @@ static void k3sm_interconnect_pin_failed(int err) {
  * the profile cannot scope network-bind to a pod's own /32, so another pod can
  * bind this pod's address and then receive the loopback dials this rung moves.
  * Before the rung, a pod could not take over a host service's 127.0.0.1 port.
- * This is the shared same-node trust domain (DESIGN §3), not a new boundary to
+ * This is the shared same-node trust domain (k3sm/docs/DESIGN.md §3), not a new boundary to
  * rely on; untrusted neighbours belong on the vm RuntimeClass. Likewise, for a
  * non-root pod, XNU refuses a specific bind on a port that another uid holds
  * as a wildcard, so such a host listener also reads as held. The moved dial
