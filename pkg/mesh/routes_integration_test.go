@@ -303,7 +303,7 @@ func requireNoLiveMesh(t *testing.T, rt kernelRouteTable) {
 }
 
 // requireRoot gates a test that cannot run unprivileged (it creates a utun, assigns
-// addresses and installs kernel routes) on the root capability: a skip on a laptop,
+// addresses and installs kernel routes) on the root capability: a skip on an unprivileged machine,
 // a failure when K3SM_CI_REQUIRE names root.
 func requireRoot(t *testing.T) {
 	t.Helper()

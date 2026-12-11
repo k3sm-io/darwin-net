@@ -17,8 +17,8 @@
     {
       "_items" : [
         {
-          "_name" : "Mac Studio",
-          "device_name_key" : "Mac Studio",
+          "_name" : "Mac Desktop",
+          "device_name_key" : "Mac Desktop",
           "domain_uuid_key" : "00000000-0000-4000-8000-000000000003",
           "mode_key" : "thunderbolt_mode",
           "receptacle_upstream_ambiguous_tag" : {

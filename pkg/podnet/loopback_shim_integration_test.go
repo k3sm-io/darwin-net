@@ -38,7 +38,7 @@ const (
 	lbTestBasePort = 18640 // the harness listens on 18640..18643
 )
 
-// TestShimLoopbackConnectReachesOwnPodListener is the B1845 gate. One harness
+// TestShimLoopbackConnectReachesOwnPodListener is the gate for the loopback rung. One harness
 // process plays a pod with the REAL shim injected (built by hack/build-shim.sh)
 // and K3SM_POD_IP set: its wildcard listeners are moved onto the pod address by
 // the bind rung, and its loopback dials must reach them. Beside it the test runs

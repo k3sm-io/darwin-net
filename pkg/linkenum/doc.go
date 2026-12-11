@@ -47,7 +47,7 @@ limitations under the License.
 // # Canaries
 //
 // The parsers are pinned by recorded fixtures in testdata, one per output format
-// and machine shape (a six-port desktop and a two-port laptop, cabled and not). A
+// and machine shape (a six-port desktop and a two-port portable, cabled and not). A
 // macOS release that changes a format turns those tests red, the same idiom as a
 // symbol canary for an SPI.
 package linkenum

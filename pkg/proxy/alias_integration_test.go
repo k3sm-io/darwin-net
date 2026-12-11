@@ -40,7 +40,7 @@ import (
 )
 
 // requireRoot gates the test on the root capability (ifconfig alias needs it): a skip
-// on a laptop, a failure when K3SM_CI_REQUIRE names root. Run under sudo with
+// on an unprivileged machine, a failure when K3SM_CI_REQUIRE names root. Run under sudo with
 // -tags integration.
 func requireRoot(t *testing.T) {
 	t.Helper()
