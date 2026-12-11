@@ -381,7 +381,7 @@ phases:
         deliverables:
           - id: M17.2-d1
             done: true  # 2026-10-05 — pkg/linkenum (bc7575f): Exec runs system_profiler/networksetup/ibv_devices by absolute path, Join keys receptacle N to `Thunderbolt N`, HardwarePorts is the single networksetup mapping (ErrNoThunderboltService when none); recorded fixtures for a 6-port desktop and a 2-port portable, cabled and uncabled, pinned by TestPortsFromRecordedFixtures / TestHardwarePortsMapsOnlyThunderboltNames; no cgo, no verbs.h
-            desc: "pkg/linkenum — exec-only Thunderbolt port enumeration, run unprivileged as _k3sm: /usr/sbin/system_profiler SPThunderboltDataType -json + /usr/sbin/networksetup -listallhardwareports (plain executables by absolute path, no SPI, no cgo) joined exactly as F3 describes, plus ibv_devices (exec, parsed) for the RDMA device, behind a swappable interface with recorded-fixture canaries per macOS build (the symbol-canary idiom for text formats). Yields []Port{Iface, PortOrdinal, DomainUUID, PeerDomainUUID, SpeedGbps, RDMADevice}; RDMADevice = rdma_<iface> iff ibv_devices lists it. A port maps to a Thunderbolt hardware port ONLY by the networksetup `Thunderbolt N` hardware-port name, never by interface name; a deleted Thunderbolt Bridge service yields a NoThunderboltService condition; state is keyed by DomainUUID, never by a cached enX name. This is the SINGLE HardwarePorts implementation netd (root-side validation) and k3sm (pairing trust decision, the DirectLink writer) both call — production is its own networksetup parse, tests inject. No librdma link in any k3sm.io module at v1, and infiniband/verbs.h is barred from this repo."
+            desc: "pkg/linkenum — exec-only Thunderbolt port enumeration, run unprivileged as _k3sm: /usr/sbin/system_profiler SPThunderboltDataType -json + /usr/sbin/networksetup -listallhardwareports (plain executables by absolute path, no SPI, no cgo) joined exactly as F3 describes, plus ibv_devices (exec, parsed) for the RDMA device, behind a swappable interface with representative-fixture canaries per macOS build (the symbol-canary idiom for text formats). Yields []Port{Iface, PortOrdinal, DomainUUID, PeerDomainUUID, SpeedGbps, RDMADevice}; RDMADevice = rdma_<iface> iff ibv_devices lists it. A port maps to a Thunderbolt hardware port ONLY by the networksetup `Thunderbolt N` hardware-port name, never by interface name; a deleted Thunderbolt Bridge service yields a NoThunderboltService condition; state is keyed by DomainUUID, never by a cached enX name. This is the SINGLE HardwarePorts implementation netd (root-side validation) and k3sm (pairing trust decision, the DirectLink writer) both call — production is its own networksetup parse, tests inject. No librdma link in any k3sm.io module at v1, and infiniband/verbs.h is barred from this repo."
           - id: M17.2-d2
             done: true  # 2026-10-05 — pkg/linkwatch (86d4e76): LinkEvents with the mandatory 2 s Poller and a best-effort read-only PF_ROUTE RouteReader, merged and debounced 500 ms; Gone is its own event; pinned over a fake clock and lister (TestPollerReportsStateChangesAndVanishings, TestDebounceCoalescesABurstAndDropsRepeats); wired into mesh.Watcher.WatchLinks (TestLinkEventsTriggerTheReconcile); a cable pull leaves enX IFF_UP|IFF_RUNNING and PF_ROUTE silent, so the poll now also reads the carrier with an unprivileged SIOCGIFMEDIA (IFM_AVALID+IFM_ACTIVE; no media report = flags decide; a per-interface read error is logged once and spares the rest) and reports the pull within one poll (TestPollReportsCarrierLoss)
             desc: "pkg/linkwatch — a consumer-defined LinkEvents interface with two implementations: a MANDATORY 2 s net.Interfaces() flag poll (primary, cheap, pure Go) and an unprivileged PF_ROUTE reader of RTM_IFINFO/RTM_NEWADDR/RTM_DELADDR as the latency optimisation (writes need root; reads do not). Events are debounced 500 ms and call the same Reconcile the MeshPeer informer calls; the 30 s resync stays the backstop. An interface that VANISHES is RemoveLink + re-ConfigureLink on reappearance, never a flag flip. If S1 shows PF_ROUTE silent for a Thunderbolt enX, the poll is the only source."
@@ -419,23 +419,23 @@ M0 was a single node advertising the node IP for pods; no Service proxy, IPAM, o
 
 ## M1 — Services + DNS (single node) 🟡
 
-**Cross-repo deps:** `apis:M1.2` (Service-proxy + DNS-shim shared types); soft-coordinates with
-`apis:M1.1` `PodBox` (the pod IP field).
+**Cross-repo deps:** `apis:M1` (Service-proxy + DNS-shim shared types); soft-coordinates with
+`apis:M1` `PodBox` (the pod IP field).
 
-### M1.1 — userspace Service proxy 🟡
+### M1 — userspace Service proxy 🟡
 **Deliverables**
-- ✅ `M1.1-d1` `pkg/proxy`: ClusterIP on an lo0 alias, watch Services/EndpointSlices, L4-LB to local backends; NodePort binds `*:port`. (kube-proxy is never built.) — `RoutingTable` (pure core), `Proxy` (per-VIP serialized workers; ClusterIP binds the specific lo0 alias, NodePort binds `*:port`), `aliasManager` seam (`ifconfig lo0 alias` real impl + rootless fake), `Watcher` (client-go informers). SessionAffinity struck per Wave-0.
+- ✅ `pkg/proxy`: ClusterIP on an lo0 alias, watch Services/EndpointSlices, L4-LB to local backends; NodePort binds `*:port`. (kube-proxy is never built.) — `RoutingTable` (pure core), `Proxy` (per-VIP serialized workers; ClusterIP binds the specific lo0 alias, NodePort binds `*:port`), `aliasManager` seam (`ifconfig lo0 alias` real impl + rootless fake), `Watcher` (client-go informers). SessionAffinity struck per Wave-0.
 
 **Acceptance (exit gate)**
-- ✅ `M1.1-a1` ClusterIP VIP load-balances across endpoints in a faked watch (pure routing table) — *method: unit* → `TestRoutingTableReadyFilter` (unready endpoint NEVER picked), `TestRoutingTablePickDistribution` (round-robin + explicit-index distribution), `TestProxyReconcileLoadBalances` (full reconcile path LBs over ready backends, rootless).
-- ✅ `M1.1-a2` lo0 alias create/teardown idempotent + leak-free under churn — *method: integration* → `TestLo0AliasIdempotentLeakFree`, `TestLo0AliasChurn`, `TestProxyVIPOnRealAlias` (build tag `integration`, root-gated `t.Skip`). Logic verified + compiles; the live-root assertion runs under `sudo`/CI (no passwordless sudo in the build session). The rootless tier binds `127.0.0.1` by distinct port — see the macOS note below.
+- ✅ ClusterIP VIP load-balances across endpoints in a faked watch (pure routing table) — *method: unit* → `TestRoutingTableReadyFilter` (unready endpoint NEVER picked), `TestRoutingTablePickDistribution` (round-robin + explicit-index distribution), `TestProxyReconcileLoadBalances` (full reconcile path LBs over ready backends, rootless).
+- ✅ lo0 alias create/teardown idempotent + leak-free under churn — *method: integration* → `TestLo0AliasIdempotentLeakFree`, `TestLo0AliasChurn`, `TestProxyVIPOnRealAlias` (build tag `integration`, root-gated `t.Skip`). Logic verified + compiles; the live-root assertion runs under `sudo`/CI (no passwordless sudo in the build session). The rootless tier binds `127.0.0.1` by distinct port — see the macOS note below.
 
-### M1.2 — CoreDNS + getaddrinfo shim 🟡
+### M1 — CoreDNS + getaddrinfo shim 🟡
 **Deliverables**
-- ✅ `M1.2-d1` `pkg/dns`: CoreDNS on a VIP + the `DYLD_INSERT_LIBRARIES` `getaddrinfo` shim routing pod resolution to CoreDNS. — pure-Go resolver (ndots/search expansion) + CoreDNS `Corefile`/`PodDNSConfig` wiring; the shim is a clang-built C dylib (`shim/getaddrinfo_shim.c`, `hack/build-shim.sh`) keeping Go `CGO_ENABLED=0`.
+- ✅ `pkg/dns`: CoreDNS on a VIP + the `DYLD_INSERT_LIBRARIES` `getaddrinfo` shim routing pod resolution to CoreDNS. — pure-Go resolver (ndots/search expansion) + CoreDNS `Corefile`/`PodDNSConfig` wiring; the shim is a clang-built C dylib (`shim/getaddrinfo_shim.c`, `hack/build-shim.sh`) keeping Go `CGO_ENABLED=0`.
 
 **Acceptance (exit gate)**
-- ✅ `M1.2-a1` a process with the shim resolves a Service via CoreDNS; without it, it does not — *method: integration* → `TestGetaddrinfoShimResolvesViaStub` (build tag `integration`): builds the dylib, `DYLD_INSERT_LIBRARIES`-injects it into a probe, resolves a SHORT name via search through a local stub DNS; the no-shim subtest proves the negative. **Proven in isolation in this repo.** The literal *pod-under-Seatbelt* form is an integration-tier test in the `runtimed` slice (Apple's `sandbox-exec` strips `DYLD_*`; the shim only loads via runtimed's non-platform exec-shim). Resolver/ndots core covered by unit tests (`TestCandidateNamesSearchExpansion`, `TestCandidateNamesShortNameAlwaysSearched`, `TestLookupHostShortNameViaSearch`).
+- ✅ a process with the shim resolves a Service via CoreDNS; without it, it does not — *method: integration* → `TestGetaddrinfoShimResolvesViaStub` (build tag `integration`): builds the dylib, `DYLD_INSERT_LIBRARIES`-injects it into a probe, resolves a SHORT name via search through a local stub DNS; the no-shim subtest proves the negative. **Proven in isolation in this repo.** The literal *pod-under-Seatbelt* form is an integration-tier test in the `runtimed` slice (Apple's `sandbox-exec` strips `DYLD_*`; the shim only loads via runtimed's non-platform exec-shim). Resolver/ndots core covered by unit tests (`TestCandidateNamesSearchExpansion`, `TestCandidateNamesShortNameAlwaysSearched`, `TestLookupHostShortNameViaSearch`).
 
 > **macOS rootless-bind note:** unlike Linux's whole `127.0.0.0/8`, only `127.0.0.1` is bindable
 > without a root-created `lo0` alias on macOS (verified). So the rootless proxy tests bind `127.0.0.1`
@@ -444,12 +444,12 @@ M0 was a single node advertising the node IP for pods; no Service proxy, IPAM, o
 
 ## M2 — IP-per-pod + bind discipline + in-pod API resolution ✅
 
-**Cross-repo deps:** `apis:M2.1` (the M2 daemon-surface / `PodBox` extension the `PodNetwork` seam
+**Cross-repo deps:** `apis:M2` (the M2 daemon-surface / `PodBox` extension the `PodNetwork` seam
 rides). Pairs with `runtimed:M2` (runtimed binds the process; darwin-net provisions the IP).
 
-### M2.1 — IP-per-pod lo0 alias IPAM + the `PodNetwork` seam ✅
+### M2 — IP-per-pod lo0 alias IPAM + the `PodNetwork` seam ✅
 **Deliverables**
-- ✅ `M2.1-d1` `ifconfig lo0 alias <ip>/32` IPAM from the node's `podCIDR` (per-node /24 out of
+- ✅ `ifconfig lo0 alias <ip>/32` IPAM from the node's `podCIDR` (per-node /24 out of
   `100.64.0.0/10`); the `PodNetwork` interface `runtimed` calls during pod setup (allocate IP, plumb
   lo0 alias, return the IP to bind). runtimed binds the process to the returned IP via `IP_BOUND_IF`.
   — `pkg/podnet`: `Allocator` (pure-logic IPAM core — `NodeCIDR` per-node /24 carve, unique /32
@@ -462,14 +462,14 @@ rides). Pairs with `runtimed:M2` (runtimed binds the process; darwin-net provisi
   **M4** (the root `netd` daemon boundary owns the `pf` sub-anchor).
 
 **Acceptance (exit gate)**
-- ✅ `M2.1-a1` IPAM allocate/release is leak-free + idempotent under churn (pure-logic table test);
+- ✅ IPAM allocate/release is leak-free + idempotent under churn (pure-logic table test);
   the per-node /24 carve is collision-free and stable across restart — *method: unit* →
   `TestNodeCIDRCarveCollisionFree` (disjoint /24s per index; out-of-range fails fast),
   `TestNodeCIDRStableAcrossRestart` (same index ⇒ same /24, no persistence),
   `TestAllocatorUniqueNoDoubleAllocation` (every host once, reserved addrs skipped, exhaustion),
   `TestAllocatorReleaseLeakFree` + `TestAllocatorChurnLeakFree` (release returns to empty; 200-cycle
   churn never leaks), `TestAllocateSpecific`, `TestNewAllocatorRejectsNonSlash24`.
-- ✅ `M2.1-a2` `PodNetwork.Setup` plumbs the lo0 alias and returns the bindable IP; teardown removes
+- ✅ `PodNetwork.Setup` plumbs the lo0 alias and returns the bindable IP; teardown removes
   it (root-gated integration on a capable host) — *method: integration* →
   `TestPodNetworkSetupTeardownOnRealLo0`, `TestLo0AliasIdempotentLeakFree`, `TestLo0AliasChurn` (build
   tag `integration`, root-gated `t.Skip`; the live-lo0 assertion runs under `sudo`/CI). The rootless
@@ -479,8 +479,8 @@ rides). Pairs with `runtimed:M2` (runtimed binds the process; darwin-net provisi
   `TestNetworkTeardownIdempotentLeakFree`, `TestNetworkSetupTeardownChurnLeakFree`,
   `TestNetworkSetupRollsBackOnAliasFailure`, `TestNetworkEmptyPodID`.
 
-### M2.2 — in-pod resolution of `kubernetes.default.svc` under the confined runtime ✅
-**Reduced to verification + doc** (as the ledger anticipated — no new darwin-net component). The M1
+### M2 — in-pod resolution of `kubernetes.default.svc` under the confined runtime ✅
+**Reduced to verification + doc** (as the phase plan anticipated — no new darwin-net component). The M1
 resolver's ndots/search candidate expansion already resolves the in-pod-API name without special-casing:
 `kubernetes.default.svc` is just a Service name, so its partial form expands through the search list to
 the canonical `kubernetes.default.svc.cluster.local` (the apiserver auto-creates that Service / its
@@ -489,9 +489,9 @@ ClusterIP), and a cross-namespace `<svc>.<ns>` form expands to `<svc>.<ns>.svc.c
 **documented constraint**.
 
 **Deliverables**
-- ✅ `M2.2-d1` In-pod DNS resolution of `kubernetes.default.svc` (and cluster names generally) under
+- ✅ In-pod DNS resolution of `kubernetes.default.svc` (and cluster names generally) under
   Seatbelt confinement. **No new darwin-net code** — proven against the M1 resolver and **documented**
-  in `pkg/dns/doc.go` ("In-pod kube-apiserver resolution (M2.2)"). Apple's `sandbox-exec` **strips
+  in `pkg/dns/doc.go` ("In-pod kube-apiserver resolution (M2)"). Apple's `sandbox-exec` **strips
   `DYLD_*`** from the child env, so the `DYLD_INSERT_LIBRARIES` getaddrinfo shim only loads under
   runtimed's **non-platform exec-shim** backend; the **decision of record** is to **pin that backend**
   for the in-pod-API resolution path (coordinate with `runtimed:M2`). The **machine-wide DNS-proxy**
@@ -499,26 +499,26 @@ ClusterIP), and a cross-namespace `<svc>.<ns>` form expands to `<svc>.<ns>.svc.c
   documented as the future option for a platform/confined backend where `DYLD_*` cannot survive.
 
 **Acceptance (exit gate)**
-- ✅ `M2.2-a1` a pod resolves `kubernetes.default.svc` via CoreDNS, and the confined-backend limitation
+- ✅ a pod resolves `kubernetes.default.svc` via CoreDNS, and the confined-backend limitation
   (`DYLD_*` stripped) is documented with the chosen mitigation (backend pin) — *method: integration* →
   the darwin-net resolution logic is proven by `TestInPodKubernetesAndCrossNamespaceResolution` (the
   partial `kubernetes.default.svc`, its FQDN/trailing-dot forms, and cross-namespace `db.prod` all
   resolve through the candidate-name expansion to the right FQDN; a **bare** `db` does **NOT** cross
   namespaces) and `TestCandidateNamesCrossNamespaceContract` (the same contract at the pure-expansion
-  layer). Both are pure-logic table tests, **no root**. Mirroring `M1.2-a1`, the literal
+  layer). Both are pure-logic table tests, **no root**. Mirroring `M1`, the literal
   *pod-under-the-exec-shim-backend* end-to-end leg is a cross-repo integration test in the
   `runtimed`/`k3sm` slice (the backend that keeps `DYLD_*` alive lives there); the darwin-net half — the
   resolver + the documented backend-pin decision — is complete here.
 
 ## M3 — wireguard mesh + NodePort + infra-VIP exemption ✅
 
-**Cross-repo deps:** `apis:M3.2` (`MeshPeer` CRD + mesh-enroll payloads — the M3 re-plan split mesh
-out of storage `apis:M3.1` into `apis:M3.2`, which darwin-net's mesh depends on). `M3.3` additionally
-`depends_on` `k3sm:M3.3` (the node-local `kubernetes` endpoint rewrite). Validated on two real Macs.
+**Cross-repo deps:** `apis:M3` (`MeshPeer` CRD + mesh-enroll payloads — the M3 re-plan split mesh
+out of the storage contracts into the mesh contracts in `apis:M3`, which darwin-net's mesh depends on). `M3` additionally
+`depends_on` `k3sm:M3` (the node-local `kubernetes` endpoint rewrite). Validated on two real Macs.
 
-### M3.1 — wireguard-go mesh over utun + MeshPeer consumption ✅
+### M3 — wireguard-go mesh over utun + MeshPeer consumption ✅
 **Deliverables**
-- ✅ `M3.1-d1` `pkg/mesh` over a root-created `utun` via **wireguard-go** (pinned pseudo-version;
+- ✅ `pkg/mesh` over a root-created `utun` via **wireguard-go** (pinned pseudo-version;
   builds `CGO_ENABLED=0`). Consumes the `net.k3sm.io/v1` `MeshPeer` CRD: `AllowedIPs` per peer = its
   podCIDR, **symmetric**, and the mesh asserts **`AllowedIPs == podnet IPAM CIDR == node.spec.podCIDR`
   (equality, not just symmetry)**. The four load-bearing mechanics from the M3 re-plan — each
@@ -538,7 +538,7 @@ out of storage `apis:M3.1` into `apis:M3.2`, which darwin-net's mesh depends on)
     lo0). No relay (mutually-routable/same-L2 endpoints). Private keys never leave the node.
 
 **Acceptance (exit gate)**
-- ✅ `M3.1-a1` the mesh mechanics are proven by pure-logic named unit tests (no root):
+- ✅ the mesh mechanics are proven by pure-logic named unit tests (no root):
   `TestMeshRoutesPerPeerNotAggregate` (one /24 per peer; own /24 + `/10` aggregate never routed),
   `TestMeshEgressSourceReserved` (mesh `/32` derived from podCIDR **and** excluded from the
   allocator — first pod IP `.2`), `TestMeshAllowedIPsEqualsCIDR` (equality per peer; symmetric-but-
@@ -547,12 +547,12 @@ out of storage `apis:M3.1` into `apis:M3.2`, which darwin-net's mesh depends on)
   (`//go:build integration`, `t.Skip` without root). Two-real-Macs reachability (`iperf3` both
   directions) + bounce→reconverge is the `K3SM_LAB=1` gate — *method: unit + integration*
 
-### M3.2 — NodePort in the userspace Service proxy (TCP) ✅
+### M3 — NodePort in the userspace Service proxy (TCP) ✅
 **Deliverables**
-- ✅ `M3.2-d1` NodePort Services in the userspace Service proxy: a non-zero `ServicePort.NodePort`
+- ✅ NodePort Services in the userspace Service proxy: a non-zero `ServicePort.NodePort`
   opens a node-wide `*:nodePort` (wildcard) **TCP** listener alongside the ClusterIP listener,
   L4-LB to the **same** ready endpoints (reusing the M1 `RoutingTable`). The listener path existed
-  since M1; M3.2 makes it the explicit, documented NodePort path (`proxy.openListener` + `doc.go`
+  since M1; M3 makes it the explicit, documented NodePort path (`proxy.openListener` + `doc.go`
   `# NodePort`). **`externalTrafficPolicy: Cluster` only** — the userspace L4 splice opens a fresh
   backend connection and so does **not** preserve the client source IP, so
   `externalTrafficPolicy: Local` is not honored (documented). **No `apis` change** —
@@ -562,7 +562,7 @@ out of storage `apis:M3.1` into `apis:M3.2`, which darwin-net's mesh depends on)
   the relay lands**.
 
 **Acceptance (exit gate)**
-- ✅ `M3.2-a1` proven by the named pure-logic/faked unit test (no root) `TestNodePortBindsWildcard`:
+- ✅ proven by the named pure-logic/faked unit test (no root) `TestNodePortBindsWildcard`:
   a TCP NodePort Service yields a `*:nodePort` wildcard listener that load-balances across ready
   backends (dialed via loopback), and a UDP NodePort opens **no** listener (relay deferred → not
   claimed); the `externalTrafficPolicy: Cluster` semantics (no client-source-IP preservation through
@@ -570,9 +570,9 @@ out of storage `apis:M3.1` into `apis:M3.2`, which darwin-net's mesh depends on)
   reachability on a real `*:nodePort` is the root-gated/lab integration leg — *method: unit +
   integration*
 
-### M3.3 — infra-VIP exemption from podCIDR mesh steering (multi-node correctness) ✅
+### M3 — infra-VIP exemption from podCIDR mesh steering (multi-node correctness) ✅
 **Deliverables**
-- ✅ `M3.3-d1` Keep the **infra VIPs** — the `kubernetes` ClusterIP (`10.43.0.1`) and the kube-dns
+- ✅ Keep the **infra VIPs** — the `kubernetes` ClusterIP (`10.43.0.1`) and the kube-dns
   VIP (`10.43.0.10`) — node-local so they are **never steered over the mesh** (they are **not** in
   any pod's podCIDR, so no peer's symmetric `AllowedIPs` = podCIDR covers them → a mesh-steered infra
   VIP blackholes in-pod kubectl + DNS on multi-node). darwin-net's half: **(1)** a per-node resolver
@@ -586,22 +586,22 @@ out of storage `apis:M3.1` into `apis:M3.2`, which darwin-net's mesh depends on)
   no routing entry) so the per-node resolver (which binds `10.43.0.10:53` directly) never hits `EADDRINUSE` (the M1
   UDP path only dodged it by accident; TCP had no exemption). **Locality stays a hint** — `classify()`
   is **not** made load-bearing for steering (it mislabels loopback/node-local as remote); infra VIPs
-  stay off the utun because the mesh installs kernel routes for peer pod /24s **only** (M3.1
+  stay off the utun because the mesh installs kernel routes for peer pod /24s **only** (M3
   `RouteSet`), never the `10.43/16` infra range. The `kubernetes` `10.43.0.1` **endpoint rewrite** to
-  a node-local apiserver/proxy address is **k3sm-owned** (`k3sm:M3.3`, the `depends_on` edge);
+  a node-local apiserver/proxy address is **k3sm-owned** (`k3sm:M3`, the `depends_on` edge);
   darwin-net provides the per-node resolver + the exemption seam, and k3sm ensures the `10.43.0.10/32`
   lo0 alias for its per-node resolver (root/netd boundary).
 
 **Acceptance (exit gate)**
-- ✅ `M3.3-a1` the darwin-net half is proven by the named pure-logic/faked unit test (no root):
+- ✅ the darwin-net half is proven by the named pure-logic/faked unit test (no root):
   `TestKubeDNSVIPExemptFromProxy` (with `WithInfraVIPExemptions` the proxy owns the kube-dns VIP for
   **neither** `53/TCP` nor `53/UDP` — no worker, no alias-ensure, no routing entry — while a normal
   ClusterIP Service **is** still claimed, so the exemption is VIP-specific); `TestKubeDNSVIPExemptFromProxy`
-  is now the surviving proof of the M3.3 darwin-net half (renderer deleted 2026-08-29; row reconciled
+  is now the surviving proof of the M3 darwin-net half (renderer deleted 2026-08-29; row reconciled
   2026-08-31 — the retired unit test that proved the now-deleted Corefile-rendering type is removed
   along with it). The full
   two-node leg (in-pod resolution of + connection to `10.43.0.1` and `10.43.0.10` from a pod on the
-  **non-control-plane** node) is the `K3SM_LAB=1` two-Mac gate and needs `k3sm:M3.3` (the node-local
+  **non-control-plane** node) is the `K3SM_LAB=1` two-Mac gate and needs `k3sm:M3` (the node-local
   `kubernetes` endpoint rewrite) — *method: unit + integration*
 
 ## M4 — Hardening ⬜
@@ -610,16 +610,16 @@ Headline: probes/NodePort/LB completion; the root `k3sm-netd` daemon boundary ha
 
 ## M5 — vm RuntimeClass networking 🟡
 
-**Cross-repo deps:** `apis:M5.1` (the `runtime.k3sm.io` handler-config mapping `runtimeClassName: vm`
+**Cross-repo deps:** `apis:M5` (the `runtime.k3sm.io` handler-config mapping `runtimeClassName: vm`
 → the existing `SANDBOX_BACKEND_VM`). Pairs with `runtimed:M5` (the Virtualization.framework backend
 behind `sandbox.Backend`). The verifiable parts are unit; the live attach + reachability are lab tier
 (`K3SM_LAB=1`). **NAT, not bridged**: the guest attaches via `VZNATNetworkDeviceAttachment` (needs only
 `com.apple.security.virtualization`); a **bridged/raw-vmnet** attachment needs the Apple-restricted
 `com.apple.vm.networking` entitlement, ruled unobtainable — so "bridged" is struck from the deliverable.
 
-### M5.1 — guest networking for the `vm` RuntimeClass 🟡
+### M5 — guest networking for the `vm` RuntimeClass 🟡
 **Deliverables**
-- 🟡 `M5.1-d1` Guest networking for the `vm` RuntimeClass guest (a Linux micro-VM behind the existing
+- 🟡 Guest networking for the `vm` RuntimeClass guest (a Linux micro-VM behind the existing
   swappable `sandbox.Backend` seam). The **`IP_BOUND_IF` bind discipline is host-process-only**: a
   Virtualization.framework guest has its **own network stack**, so the guest's own connectivity
   comes from a **`VZNATNetworkDeviceAttachment`** (NAT). Since the alias change, the pod's published /32 is still
@@ -639,10 +639,10 @@ behind `sandbox.Backend`). The verifiable parts are unit; the live attach + reac
   scope for M5).
 
 **Acceptance (exit gate)**
-- ⬜ `M5.1-a1` a pod under `runtimeClassName: vm` is assigned a guest IP via the
+- ⬜ a pod under `runtimeClassName: vm` is assigned a guest IP via the
   `VZNATNetworkDeviceAttachment` and is reachable + can reach a ClusterIP Service and the cluster
   resolver — *method: integration* (lab)
-- ✅ `M5.1-a2` the networking config selects the VM (NAT) path when the pod's backend is the VM; the
+- ✅ the networking config selects the VM (NAT) path when the pod's backend is the VM; the
   host-process path is unaffected — *method: unit* → `TestVMPodSelectsVmnetPathAndAliasesPublished`
   (a vm pod via `SetupGuest` returns a `GuestNetwork`; a host-process pod via `Setup` gets no vmnet
   config; both pods' published /32 is aliased on lo0 for the pod's lifetime and teardown removes
@@ -658,9 +658,9 @@ behind `sandbox.Backend`). The verifiable parts are unit; the live attach + reac
   `TestReattachGuestOwnsPublishedAlias`, `TestSetupGuestIdempotentAndBackendMismatch`,
   `TestBackendString`.
 
-### M5.2 — guest-side cluster resolver (the `DYLD` shim is Darwin-only) 🟡
+### M5 — guest-side cluster resolver (the `DYLD` shim is Darwin-only) 🟡
 **Deliverables**
-- 🟡 `M5.2-d1` A **guest-side resolver** so cluster names (`<svc>.<ns>.svc.cluster.local`,
+- 🟡 A **guest-side resolver** so cluster names (`<svc>.<ns>.svc.cluster.local`,
   `kubernetes.default.svc`) resolve **inside** the Linux guest. The Darwin `DYLD_INSERT_LIBRARIES`
   getaddrinfo shim is **meaningless in a Linux guest** (no dyld; glibc/musl NSS instead). **Landed
   (unit-verifiable):** `pkg/dns.GuestResolvConf` renders the guest's `/etc/resolv.conf` **content**
@@ -672,7 +672,7 @@ behind `sandbox.Backend`). The verifiable parts are unit; the live attach + reac
   static/immutable; (b) **musl** (Alpine) largely **ignores `options ndots:`** where glibc honors it.
 
 **Acceptance (exit gate)**
-- ⬜ `M5.2-a1` a process inside the `vm` guest resolves a Service name and `kubernetes.default.svc`
+- ⬜ a process inside the `vm` guest resolves a Service name and `kubernetes.default.svc`
   via the cluster resolver using the guest's native resolver (`resolv.conf`/NSS), with **no `DYLD`
   shim** involved — *method: integration* (lab). The darwin-net half — the resolv.conf render — is
   proven by `TestGuestResolvConfRender` (nameserver = the DNS VIP; search/ndots from the `DNSConfig`).
@@ -684,22 +684,22 @@ its owned capability taxonomy). The **release-engineering slice** for the public
 open-source launch: **no darwin-net product code changes**, just the CI wiring and the test-honesty
 conversion.
 
-### M7.1 — public CI workflow + SkipUnless conversions ⬜
+### M7 — public CI workflow + SkipUnless conversions ⬜
 **Deliverables**
-- ⬜ `M7.1-d1` `.github/workflows/ci.yml` — a thin macOS-15 arm64 workflow over the existing commit
+- ⬜ `.github/workflows/ci.yml` — a thin macOS-15 arm64 workflow over the existing commit
   gates (`gofmt -l`, `go vet`, `CGO_ENABLED=0` build/test, `-race`); darwin-net stays pure Go, so the
   workflow pins `CGO_ENABLED=0`. Mirrors the apis/runtimed/k3sm `ci.yml`; the root-gated lo0/pf/utun
   legs stay in the nightly sudo-integration workflow (out of this repo's slice).
-- ⬜ `M7.1-d2` Convert the raw `t.Skip` integration sites (the root-gated lo0/pf/utun tests —
+- ⬜ Convert the raw `t.Skip` integration sites (the root-gated lo0/pf/utun tests —
   `TestLo0AliasIdempotentLeakFree`, `TestLo0AliasChurn`, `TestProxyVIPOnRealAlias`,
   `TestPodNetworkSetupTeardownOnRealLo0`, `TestMeshDeviceBringUpOnRealUTUN`) to the **apis-hosted**
   `k3smtest.SkipUnless(t, cap)` helper over the `root`/`lo0`/`utun`/`pf`
   taxonomy; the no-raw-`t.Skip` lint keeps a self-skip red, not silent.
-- ⬜ `M7.1-d3` `README.md` gains the **"part of k3sm"** front-door header (the cross-repo README
+- ⬜ `README.md` gains the **"part of k3sm"** front-door header (the cross-repo README
   refresh) — one-line pitch + project pointer, no stale-string offenders.
 
 **Acceptance (exit gate)**
-- ⬜ `M7.1-a1` the PR CI workflow is green (gofmt/vet/`CGO_ENABLED=0` build/test + `-race` on macos-15
+- ⬜ the PR CI workflow is green (gofmt/vet/`CGO_ENABLED=0` build/test + `-race` on macos-15
   arm64) **and** no raw `t.Skip` remains in any `-tags integration` file — every skip site routes
   through `k3smtest.SkipUnless` — *method: unit*
 
@@ -709,44 +709,44 @@ conversion.
 "darwin-net has no work" claim is **machine-checked** by the S1 exit criterion. The entry is
 kept honest (not silent) by carrying darwin-net's **one** real obligation.
 
-**Cross-repo deps:** `k3sm:M8.0` (the S1 spike, whose findings file carries this entry's evidence) +
-`runtimed:M8.2` (the `allow_internet_egress` d2 profile the S1 download runs under). *Re-scoped
+**Cross-repo deps:** `k3sm:M8` (the S1 spike, whose findings file carries this entry's evidence) +
+`runtimed:M8` (the `allow_internet_egress` d2 profile the S1 download runs under). *Re-scoped
 2026-08-29, operator-directed — no golden fixture consumes an address set.*
 
-### M8.1 — documented egress-datapath address set (PF-future input) + the S1 verification obligation ⬜
+### M8 — documented egress-datapath address set (PF-future input) + the S1 verification obligation ⬜
 **Deliverables**
-- ⬜ `M8.1-d1` darwin-net still has **no product work** in M8. The obligation is re-scoped
+- ⬜ darwin-net still has **no product work** in M8. The obligation is re-scoped
   (2026-08-29, operator-directed — per-IP SBPL scoping does not compile on macOS 26,
   so no golden fixture consumes an address set): **DOCUMENT** the production egress datapath's
   **host-listener address set** (DNS shim → Service-proxy dialer → egress: the VIPs, the pod's lo0 alias,
   the mesh-egress /32) as the named input to the **FUTURE network-layer (PF) egress enforcement item**
-  (a backlog item), in this repo's docs (the datapath authority record). The S1 exit-criterion
+  (a planned follow-up), in this repo's docs (the datapath authority record). The S1 exit-criterion
   verification obligation stands: the HF weight download through the production datapath must succeed
   under the generated egress profile. (Cross-domain owner: the darwin-systems → pod-networking
   datapath boundary.)
 
 **Acceptance (exit gate)**
-- ✅ `M8.1-a1` record committed 2026-08-31 (`docs/EGRESS-DATAPATH.md`); the S1-findings half rides
+- ✅ record committed 2026-08-31 (`docs/EGRESS-DATAPATH.md`); the S1-findings half rides
   the k3sm findings file as recorded. The documented address set is committed (datapath-authority
   record) **and** the
-  `k3sm:M8.0` S1 findings file records the HF-weight download through the production datapath
+  `k3sm:M8` S1 findings file records the HF-weight download through the production datapath
   (DNS shim → proxy dialer → egress) under the generated `allow_internet_egress` profile
   (rides the S1 evidence) — *method: integration*
 
 ## M10 — Kubernetes conformance hardening ⬜
 
-**Cross-repo deps:** `runtimed:M10.1` + `k3sm:M10.1` (the per-pod-IP wiring — replacing the
+**Cross-repo deps:** `runtimed:M10` + `k3sm:M10` (the per-pod-IP wiring — replacing the
 `supervisor.NodeNetwork{}` no-op seam with an adapter over `pkg/podnet.Network` so `pod_ip` is a
 distinct `/32`, not ≈nodeIP). **Scope: conformance hardening, not a certification** —
 k3sm cannot pass Sonobuoy `[Conformance]`; M10 raises honest fidelity where the Darwin substrate
-allows. darwin-net's slices are M10.1 (DNS record synthesis), M10.3 (Ingress L7 datapath), and M10.4
-(NetworkPolicy L4 subset); M10.0 (apiserver config) and M10.2 (workload-execution fidelity) carry no
+allows. darwin-net's slices are DNS record synthesis, the Ingress L7 datapath, and
+the NetworkPolicy L4 subset (all M10); the apiserver config and workload-execution fidelity slices carry no
 darwin-net product code.
 
-### M10.1 — DNS record synthesis (per-pod-A / headless / SRV / PTR) ⬜
+### M10 — DNS record synthesis (per-pod-A / headless / SRV / PTR) ⬜
 **Deliverables**
-- ⬜ `M10.1-d1` Extend the in-process netserve resolver to synthesize **per-pod-A / headless
-  (all-backends) / SRV / PTR** records from EndpointSlices, gated on the M10.1 per-pod-`/32` wiring
+- ⬜ Extend the in-process netserve resolver to synthesize **per-pod-A / headless
+  (all-backends) / SRV / PTR** records from EndpointSlices, gated on the M10 per-pod-`/32` wiring
   (runtimed side). **Net-new record synthesis, NOT a CoreDNS freebie** — the CoreDNS renderer at
   `pkg/dns/coredns.go` is **unconsumed**; the live resolver is k3sm's in-process A-record resolver, so
   headless/SRV/PTR must be **built**, not enabled. **Split the gate:** the **server-side** synthesis is
@@ -757,15 +757,15 @@ darwin-net product code.
   `honest-limitation (ceiling)` to the correct verdict in the same change.
 
 **Acceptance (exit gate)**
-- ⬜ `M10.1-a1` server-side synthesis proven by pure-logic/faked-watch unit tests —
+- ⬜ server-side synthesis proven by pure-logic/faked-watch unit tests —
   `TestHeadlessAndSRVRecordSynthesis` (all ready backend pod IPs, not one VIP) + per-pod-A/SRV/PTR
   from a faked EndpointSlice watch — *method: unit* (the unit-testable half)
-- ⬜ `M10.1-a2` in-pod SRV/PTR resolution via the getaddrinfo-shim `res_query` extension (an SRV +
+- ⬜ in-pod SRV/PTR resolution via the getaddrinfo-shim `res_query` extension (an SRV +
   a PTR reverse of a pod `/32`) — *method: integration* (lab; the follow-on gate)
 
-### M10.3 — Ingress L7 datapath ⬜
+### M10 — Ingress L7 datapath ⬜
 **Deliverables**
-- ⬜ `M10.3-d1` An in-process userspace **L7 HTTP(S) reverse-proxy in its OWN package** (`pkg/ingress`
+- ⬜ An in-process userspace **L7 HTTP(S) reverse-proxy in its OWN package** (`pkg/ingress`
   or `pkg/l7`) — **not** accreted onto the L4 `pkg/proxy`. Host/path routing, default backend, **TLS
   termination**, fronting the ClusterIP VIPs. Bound to a **specific node address** via the netd
   `VerbBindPort` fd-passing seam (**netd rejects `*:80`**). The **TLS private key stays
@@ -775,28 +775,28 @@ darwin-net product code.
   `status.loadBalancer` is k3sm-owned.
 
 **Acceptance (exit gate)**
-- ⬜ `M10.3-a1` host/path route + default backend + TLS termination proven by faked/pure-logic unit
+- ⬜ host/path route + default backend + TLS termination proven by faked/pure-logic unit
   tests (the TLS key never touches a filesystem path); the specific-node bind + real `:80/:443` via
   `VerbBindPort` is the integration leg; `hack/acceptance/m10-ingress.sh` is the k3sm composite —
   *method: unit + integration*
 
-### M10.4 — NetworkPolicy L4 subset ⬜
+### M10 — NetworkPolicy L4 subset ⬜
 **Deliverables**
-- ⬜ `M10.4-d1` A userspace-proxy dst-VIP **allow/deny subset**, documented as a **policy hint on
-  Service-VIP-mediated ingress ONLY — NOT tenant isolation**. **The M10.1→M10.4 causal link**:
-  once M10.1 gives each pod its own `/32`, direct pod-IP→pod-IP traffic **bypasses the proxy entirely**
-  — M10.1 removes the **last L4 chokepoint** — so the policy can only enforce on Service-VIP transit.
+- ⬜ A userspace-proxy dst-VIP **allow/deny subset**, documented as a **policy hint on
+  Service-VIP-mediated ingress ONLY — NOT tenant isolation**. **The DNS-to-NetworkPolicy causal link in M10**:
+  once M10 gives each pod its own `/32`, direct pod-IP→pod-IP traffic **bypasses the proxy entirely**
+  — M10 removes the **last L4 chokepoint** — so the policy can only enforce on Service-VIP transit.
   Real isolation (shared lo0 + single `_k3sm` uid) routes to the **`vm`** RuntimeClass (M5), not this
-  L4 subset. Depends on `runtimed:M10.1` + `k3sm:M10.1` — the causal link only holds once the per-pod
+  L4 subset. Depends on `runtimed:M10` + `k3sm:M10` — the causal link only holds once the per-pod
   `/32`s exist.
 
 **Acceptance (exit gate)**
-- ⬜ `M10.4-a1` `TestNetworkPolicyL4AllowDeny` (an allow/deny verdict at the userspace-proxy dst-VIP
+- ⬜ `TestNetworkPolicyL4AllowDeny` (an allow/deny verdict at the userspace-proxy dst-VIP
   seam — allowed VIP dialed, denied VIP refused); the honest limit (pod-IP→pod-IP bypasses; isolation
   routes to `vm`) is a `docs/user/limitations.md` line-assert — *method: unit*
 
 ## Next
-M1 code is in (`pkg/proxy` + `pkg/dns`, against `apis:M1.2`). To fully close the milestone: run the
+M1 code is in (`pkg/proxy` + `pkg/dns`, against `apis:M1`). To fully close the milestone: run the
 root-gated `integration` tests under `sudo` in macOS CI (lo0 alias idempotency + the real-alias VIP)
 and land the cross-repo pod-under-Seatbelt shim e2e in the `runtimed` slice. The UDP datagram relay +
 idle-flow GC for ClusterIP Services is built (`pkg/proxy/udprelay.go`; `doc.go` `# UDP datagram
@@ -804,42 +804,42 @@ relay`); only the UDP NodePort stays deferred, for the multi-homed source-select
 `# NodePort` gives.
 
 **M2** is now decomposed for the reference-workload readiness work: IP-per-pod lo0 IPAM + the
-`PodNetwork` seam (`M2.1`) plus
-in-pod `kubernetes.default.svc` resolution under the confined runtime (`M2.2` — pin the exec-shim
+`PodNetwork` seam (`M2`) plus
+in-pod `kubernetes.default.svc` resolution under the confined runtime (`M2` — pin the exec-shim
 backend or add a DNS proxy, since `sandbox-exec` strips `DYLD_*`). **M3** is code-complete: the
-wireguard mesh (`M3.1`), NodePort `*:port` (TCP; UDP NodePort deferred — `M3.2`), and the **infra-VIP
-mesh exemption** (`M3.3` — per-node CoreDNS bound to `10.43.0.10` + the kube-dns VIP exemption from
+wireguard mesh (M3), NodePort `*:port` (TCP; UDP NodePort deferred), and the **infra-VIP
+mesh exemption** (`M3` — per-node CoreDNS bound to `10.43.0.10` + the kube-dns VIP exemption from
 proxy ownership so the two never fight for `10.43.0.10:53`). The remaining M3 legs are out of
 darwin-net's hands: the `K3SM_LAB=1` two-Mac reachability/reconverge gate and the node-local
-`kubernetes` endpoint rewrite (`k3sm:M3.3`). **M5** is in progress: the
+`kubernetes` endpoint rewrite (`k3sm:M3`). **M5** is in progress: the
 verifiable parts of the `vm` RuntimeClass guest networking are landed — the **path-selection fork**
-(`M5.1`: `podnet.Network.SetupGuest` selects the `VZNATNetworkDeviceAttachment` path with **no** lo0
+(`M5`: `podnet.Network.SetupGuest` selects the `VZNATNetworkDeviceAttachment` path with **no** lo0
 alias, since the lo0-alias / `IP_BOUND_IF` model is host-process-only) and the **guest resolv.conf
-render** (`M5.2`: `dns.GuestResolvConf`, since the `DYLD` getaddrinfo shim is Darwin-only). **NAT, not
+render** (`M5`: `dns.GuestResolvConf`, since the `DYLD` getaddrinfo shim is Darwin-only). **NAT, not
 bridged** ("bridged" struck — needs the unobtainable `com.apple.vm.networking`). The lab-gated
 remainder (`K3SM_LAB=1`) is the live NAT attach, the **guest→ClusterIP-VIP reachability** open
 question (and a possible new `netd` route-verb), and cross-node routing — a NAT-private guest IP is
-**not yet a cross-node Service backend**. M2 deps `apis:M2.1`; M5 deps `apis:M5.1`.
+**not yet a cross-node Service backend**. M2 deps `apis:M2`; M5 deps `apis:M5`.
 
 ## M11 — Linux containers & multi-arch (darwin-net slice) ⬜
 First-class design work, upgraded from M5's "same-node open question" prose (the milestone plan's
-§M11.3 governs; spike **S5** supplies the empirical inputs). **Hard cut** — a new backend
+§M11 governs; spike **S5** supplies the empirical inputs). **Hard cut** — a new backend
 branch in the existing `podnet.Backend` fork; nothing touches MeshPeer/AllowedIPs (that would be a
 named exception, explicitly out of M11).
 
-### M11.3 — vm-pod identity, reachability, attribution, trust ceiling ⬜
-**Cross-repo dep:** `apis:M11.1` (the Health lease report). **Decisions encoded here**
+### M11 — vm-pod identity, reachability, attribution, trust ceiling ⬜
+**Cross-repo dep:** `apis:M11` (the Health lease report). **Decisions encoded here**
 (fed by S5): the agent-Health lease is the **single live-address authority** for a vm pod; the
 Service-backend posture (same-node documented ceiling vs a routed bypass of vmnet's source-NAT —
 which breaks symmetric AllowedIPs, so cross-node never "just works"); the probes/port-forward
 host→guest path; source attribution (closing the proxy's fail-open UNKNOWN path for
 NAT-rewritten guest traffic).
-**Deliverables** — frontmatter `M11.3-d1…d4`: d1 guest→VIP delivery (possible new `netd` route
+**Deliverables** — frontmatter `M11…d4`: d1 guest→VIP delivery (possible new `netd` route
 verb — root-helper surface, security-critiqued); d2 the podIP model + consumer matrix
 (EndpointSlices, per-pod DNS A/PTR, downward-API, probe dialing) reconciled to the one authority;
 d3 attribution with a lease-change liveness contract; d4 the network-trust ceiling recorded
 (guest↔guest / guest→LAN segment facts → limitations.md/register, or a pf-filter forward-marker).
-**Acceptance** — frontmatter `M11.3-a1`: seams unit-proven; every live leg rides
+**Acceptance** — frontmatter `M11`: seams unit-proven; every live leg rides
 `hack/lab/m11.sh` (`K3SM_LAB=1`), never auto-greened.
 
 ## M17 — Direct links (darwin-net slice) 🟡
@@ -853,12 +853,12 @@ reader. **The utun route never leaves**: a direct peer gets two more-specific /2
 over `enX`, so on unplug the kernel deletes them and traffic falls back to the utun /24 with no
 k3sm code in the path. `TunnelMSS` stays 1340 for every path; TSO/LRO off on the Thunderbolt `enX`.
 
-### M17.2 — linkenum, linkwatch, the netd link verbs, the mesh's direct routes ✅
-**Cross-repo dep:** `apis:M17.1` (`EndpointCandidate`/`Endpoints`, the pure `LinkIP(idx, port)`
+### M17 — linkenum, linkwatch, the netd link verbs, the mesh's direct routes ✅
+**Cross-repo dep:** `apis:M17` (`EndpointCandidate`/`Endpoints`, the pure `LinkIP(idx, port)`
 over the RFC 3927 reserved /24s).
-**Deliverables** — frontmatter `M17.2-d1…d5`: d1 `pkg/linkenum`, exec-only enumeration
+**Deliverables** — frontmatter `M17…d5`: d1 `pkg/linkenum`, exec-only enumeration
 (`system_profiler SPThunderboltDataType -json`, `networksetup -listallhardwareports`,
-`ibv_devices`) behind a swappable interface with recorded-fixture canaries, the single
+`ibv_devices`) behind a swappable interface with representative-fixture canaries, the single
 `HardwarePorts` implementation netd and k3sm call, mapping only by the `Thunderbolt N` port name,
 no cgo, `verbs.h` barred; d2 `pkg/linkwatch`, a consumer-defined `LinkEvents` with a mandatory
 2 s flag poll and an unprivileged `PF_ROUTE` reader as the optimisation, debounced 500 ms; d3 netd
@@ -868,11 +868,11 @@ kernel read-back → `routeReady`), `ConfigureMeshArgs.DirectRoutes` applied all
 reconcile, `os_log` per operation; d4 `pkg/mesh` candidate selection, `RouteSpec{Prefix, Iface,
 Gateway}` with `RTAX_IFA`, the gateway-aware read-back, the 5 s ICMP liveness probe, the endpoint
 re-program on a dead direct path; d5 the named tests.
-**Acceptance** — frontmatter `M17.2-a1`: `CGO_ENABLED=0 go vet ./... && go test -race ./...` with
+**Acceptance** — frontmatter `M17`: `CGO_ENABLED=0 go vet ./... && go test -race ./...` with
 `TestClientNeverSendsDirectRoutesToOldHelper`, `TestRouteOverrideNeverBlackholes`,
 `TestDirectRouteRequiresPeerRouteReady`, `TestGatewayDerivedFromPeerPodCIDR`,
-`TestOldReaderAcceptsEndpointsField`, `go mod tidy` clean — *method: unit*. `M17.2-a2`: the kernel
+`TestOldReaderAcceptsEndpointsField`, `go mod tidy` clean — *method: unit*. `M17`: the kernel
 properties (unplug fallback by kernel deletion, no fault under a bulk flow, configd member re-add)
 ride k3sm's two-Mac `hack/lab/m17.sh` (`K3SM_LAB=1`), never auto-greened here — *method: lab*.
-**Status (2026-10-05):** d1–d5 delivered and `M17.2-a1` met in the unit tier; `M17.2-a2` stays open
+**Status (2026-10-05):** d1–d5 delivered and `M17` met in the unit tier; `M17` stays open
 for the lab rung, and the mixed-version rung is still owed before this slice merges.

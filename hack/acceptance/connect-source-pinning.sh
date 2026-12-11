@@ -2,7 +2,7 @@
 #
 # darwin-net connect-source-pinning acceptance gate — the connect() source-pinning rung.
 #
-# THE ITEM: a /32 lo0 alias installs a host route whose
+# What it checks: a /32 lo0 alias installs a host route whose
 # rt_ifa IS that alias, so XNU source-selects the DESTINATION's own address for an
 # UNBOUND dial to another pod. An earlier probe measured it: a pod holding
 # K3SM_POD_IP=100.64.99.8 dialling 100.64.99.7 was seen by the ACCEPTING side as
@@ -69,7 +69,7 @@
 # for those destinations. On a host with no default route this gate FAILS with
 # that reason named; it does not skip.
 #
-# RED BEFORE THE WORK, mutation-verified during authoring (each mutant applied to
+# Fails before the change, mutation-verified during authoring (each mutant applied to
 # the shim, gate re-run, then reverted):
 #   * connect() not registered in the interpose table (the state on main):
 #     27/9 — every connect-source-pinning.2 assertion, every trace, and connect-source-pinning.4e.

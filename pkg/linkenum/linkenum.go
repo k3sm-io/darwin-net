@@ -48,7 +48,7 @@ const maxReceptacle = 8
 // failure; compare with errors.Is.
 var ErrNoThunderboltService = errors.New("linkenum: networksetup lists no Thunderbolt hardware port")
 
-// ErrFormat reports output a parser could not read. A recorded-fixture test turns
+// ErrFormat reports output a parser could not read. A representative-fixture test turns
 // red before this reaches production on a format change.
 var ErrFormat = errors.New("linkenum: unrecognised command output")
 
