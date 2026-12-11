@@ -2,7 +2,7 @@
 #
 # darwin-net bind-interpose acceptance gate — the bind() interpose in the pod shim.
 #
-# THE ITEM: extend shim/getaddrinfo_shim.c with
+# What it checks: extend shim/getaddrinfo_shim.c with
 # an interposed bind() that rewrites a pod's WILDCARD bind onto the pod's own
 # /32, so two same-node Pods can both hold :8080 instead of colliding with
 # EADDRINUSE. Every branch of that interpose is a fixed decision of the design
@@ -47,7 +47,7 @@
 # live 100.64/10 pod-address behaviour is covered by the recorded lab evidence and the
 # two-pod end-to-end gate, not this one's job.
 #
-# RED BEFORE THE WORK: on main (no bind interpose) the enabled arm is identical
+# Fails before the change: on main (no bind interpose) the enabled arm is identical
 # to the control, so every bind-interpose.2 assertion fails and bind-interpose.4e (non-vacuity)
 # fails. Removing any single branch reds its own assertion — verified by mutation
 # during authoring.

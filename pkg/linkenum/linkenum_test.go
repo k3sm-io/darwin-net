@@ -26,7 +26,7 @@ import (
 	"testing"
 )
 
-// fixtureRun serves recorded command output from testdata: system_profiler,
+// fixtureRun serves representative command output from testdata: system_profiler,
 // networksetup and ibv_devices each map to one file. An empty name makes that
 // command fail, the way a missing executable does.
 func fixtureRun(t *testing.T, sp, ns, ibv string) CommandFunc {
@@ -59,7 +59,7 @@ const (
 	portableUUID = "00000000-0000-4000-8000-0000000000"
 )
 
-// TestPortsFromRecordedFixtures is the format canary: each case is a recorded
+// TestPortsFromRecordedFixtures is the format canary: each case is a representative
 // shape of the three outputs, and the joined ports must come out exactly.
 func TestPortsFromRecordedFixtures(t *testing.T) {
 	desktop := func(cabledReceptacle3 string, rdma map[int]bool) []Port {

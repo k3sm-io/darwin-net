@@ -3,7 +3,7 @@
 # darwin-net proxy-transport-override acceptance gate — pkg/proxy/doc.go's transport-override
 # feeder paragraph must describe reality, not the pre-M11 gap it once did.
 #
-# THE ITEM: pkg/proxy/doc.go's "Published identity vs live transport"
+# What it checks: pkg/proxy/doc.go's "Published identity vs live transport"
 # section used to close with "The feeder is the k3sm assembler (from the guest
 # agent's Health lease report) and it does not exist yet, so no override is
 # installed today." That premise is stale: k3sm's provider now runs
@@ -26,7 +26,7 @@
 #                     symbol as real (non-test) code.
 #   proxy-transport-override.4  BLOCKING  this gate parses (`bash -n`).
 #
-# RED BEFORE THE WORK: on the pre-fix doc.go, proxy-transport-override.1 fails (the stale phrase is
+# Fails before the change: on the pre-fix doc.go, proxy-transport-override.1 fails (the stale phrase is
 # present) and proxy-transport-override.2 fails (neither the feeder call nor the seam name appears
 # in that paragraph's replacement text).
 #
