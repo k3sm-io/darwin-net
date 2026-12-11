@@ -221,7 +221,7 @@ phases:
         deliverables:
           - id: M8.1-d1
             done: true  # 2026-08-30 — the address-set record + the S1 verification, per a1
-            desc: "darwin-net still has NO product work in M8. The obligation is re-scoped (2026-08-29, operator-directed per m8-plan R21 — per-IP SBPL scoping does not compile on macOS 26, so no golden fixture consumes an address set): DOCUMENT the production egress datapath's host-listener address set (DNS shim → Service-proxy dialer → egress: the VIPs, the pod's lo0 alias, the mesh-egress /32) as the named input to the FUTURE network-layer (PF) egress enforcement item (a backlog item), in this repo's docs (the datapath authority record). The S1 exit-criterion verification obligation stands: the HF weight download through the production datapath must succeed under the generated egress profile. Cross-domain owner: the darwin-systems → pod-networking datapath boundary."
+            desc: "darwin-net still has NO product work in M8. The obligation is re-scoped (2026-08-29, operator-directed — per-IP SBPL scoping does not compile on macOS 26, so no golden fixture consumes an address set): DOCUMENT the production egress datapath's host-listener address set (DNS shim → Service-proxy dialer → egress: the VIPs, the pod's lo0 alias, the mesh-egress /32) as the named input to the FUTURE network-layer (PF) egress enforcement item (a backlog item), in this repo's docs (the datapath authority record). The S1 exit-criterion verification obligation stands: the HF weight download through the production datapath must succeed under the generated egress profile. Cross-domain owner: the darwin-systems → pod-networking datapath boundary."
         acceptance:
           - id: M8.1-a1
             met: true  # 2026-08-30 run5 (rig logs run5-slice-b-egress.log): the probe pod under the generated egress profile fetched the pinned HF file through the production datapath — each link witnessed (cluster DNS via the shim where the host NXDOMAINs; the proxy dialer via the ClusterIP rungs; egress sha-identical to the staged file). The no-annotation counterfactual also succeeded — the documented ceiling, honestly recorded
@@ -291,10 +291,9 @@ phases:
     depends_on: []
     notes: >-
       First-class design work (upgraded from M5's "same-node open question" prose;
-      docs/m11-plan.md §M11.3 is authoritative), driven by spike S5's findings.
-      RE-SEQUENCED PRE-LAUNCH (2026-07-11, its R16): ships functional-EXPERIMENTAL at
-      v0.1; the network-trust-ceiling text is a LAUNCH-SLICE deliverable (its R22). BINDING
-      Phase-B decisions this sub-phase encodes: (a) pod.status.podIP authority for vm
+      the milestone plan's §M11.3 governs), driven by spike S5's findings.
+      RE-SEQUENCED PRE-LAUNCH (2026-07-11): ships functional-EXPERIMENTAL at
+      v0.1; the network-trust-ceiling text is a LAUNCH-SLICE deliverable. Phase-B decisions this sub-phase encodes: (a) pod.status.podIP authority for vm
       pods — the guest agent's Health lease is the SINGLE live-address authority (VZ
       exposes no guest-IP API; the "runtimed reconciles from the attachment" comments
       are retired); (b) the Service-backend posture — same-node documented ceiling vs
@@ -330,7 +329,7 @@ phases:
         acceptance:
           - id: M11.3-a1
             met: true  # 2026-09-01 OPERATOR SIGN-OFF, recorded in-session: the unit half is landed (the fail-closed table + the two-address consumer matrix), the live legs rode hack/lab/m11.sh green on an entitled M1 Ultra (M11-core 21/0/1, M11-lab 26/0/1 — the human-run reserve), and the operator directed the validation closed against that committed evidence. the attribution table rides d3b at v0.1.x per the recorded split, outside this acceptance.
-            check: "the identity/attribution logic is unit-proven at the seams (the fail-closed table incl. the fail-open-regression negative and the no-policy-destination-still-allowed row — the IN-SLICE half of the 2026-08-30 d3a/d3b split; the TestVMPodSourceAttribution stale-lease table rides d3b at v0.1.x; the podIP-authority consumer matrix as pure translation tables, encoding the TWO-ADDRESS model: the podCIDR /32 is the PUBLISHED identity (box.PodIp, downward-API status.podIP, EndpointSlice, DNS) and the agent-Health vmnet lease is the LIVE TRANSPORT address (host->guest dial, attribution), never published — R2 and R3 cannot both govern one address, since the lease exists only after boot and the env is baked before it); the LIVE legs — guest→VIP delivery, host→guest dial, guest DNS resolution, the Service-consumed leg — ride hack/lab/m11.sh (K3SM_LAB=1, human-run), never auto-greened"
+            check: "the identity/attribution logic is unit-proven at the seams (the fail-closed table incl. the fail-open-regression negative and the no-policy-destination-still-allowed row — the IN-SLICE half of the 2026-08-30 d3a/d3b split; the TestVMPodSourceAttribution stale-lease table rides d3b at v0.1.x; the podIP-authority consumer matrix as pure translation tables, encoding the TWO-ADDRESS model: the podCIDR /32 is the PUBLISHED identity (box.PodIp, downward-API status.podIP, EndpointSlice, DNS) and the agent-Health vmnet lease is the LIVE TRANSPORT address (host->guest dial, attribution), never published — the two cannot both govern one address, since the lease exists only after boot and the env is baked before it); the LIVE legs — guest→VIP delivery, host→guest dial, guest DNS resolution, the Service-consumed leg — ride hack/lab/m11.sh (K3SM_LAB=1, human-run), never auto-greened"
             method: unit
 
   - id: M14
@@ -339,7 +338,7 @@ phases:
     completed: 2026-09-09
     strategy: hard cut
     depends_on: []
-    note: "darwin-net's single slice of the workspace M14 program (authoritative input: docs/m14-plan.md, sub-phase M14.2-d1; the rest of M14 is k3sm-side and lab work). It exists because k3sm CANNOT bring the server onto the mesh until this lands: the server's proxy would otherwise source-bind EVERY backend dial to a mesh-egress address, which is the documented 'breaks ALL backend dials' hazard and the reason k3sm leaves netserve.Config.MeshEgressIP deliberately empty today. Scoping the bind at the DIALER is what keeps the whole program hard cut — it is a unilateral per-node decision no peer observes, so no MeshPeer/AllowedIPs protocol change (and no named exception) is triggered."
+    note: "darwin-net's single slice of the M14 program (sub-phase M14.2-d1; the rest of M14 is k3sm-side and lab work). It exists because k3sm CANNOT bring the server onto the mesh until this lands: the server's proxy would otherwise source-bind EVERY backend dial to a mesh-egress address, which is the documented 'breaks ALL backend dials' hazard and the reason k3sm leaves netserve.Config.MeshEgressIP deliberately empty today. Scoping the bind at the DIALER is what keeps the whole program hard cut — it is a unilateral per-node decision no peer observes, so no MeshPeer/AllowedIPs protocol change (and no named exception) is triggered."
     subphases:
       - id: M14.0
         title: bind the mesh-egress source only for foreign pod-CIDR destinations
@@ -371,7 +370,7 @@ phases:
     status: in-progress
     strategy: "phased (named exception: wireguard MeshPeer protocol / AllowedIPs change)"
     depends_on: [apis:M17]
-    note: "darwin-net's slice of the workspace M17 program (authoritative input: docs/m17-plan.md — Phase C encodes ONLY from that doc; its research findings F1-F7 and its BINDING resolutions R1-R15 are the inputs, and this block re-derives nothing). M17 adds direct links: a point-to-point Thunderbolt cable between two cluster Macs that k3sm discovers, addresses, routes over and prefers; this repo owns the enumeration (pkg/linkenum), the link events (pkg/linkwatch), the root-helper link verbs, and the mesh's choice of the cable as a kernel route. The named exception covers TWO contract surfaces and nothing else: (1) the mesh endpoint/route protocol across nodes — MeshPeerSpec gains the additive Endpoints[] candidate list and a direct peer gets gateway routes over the cable; AllowedIPs is unchanged; (2) the additive k3sm-netd helper IPC minor bump 1.0 -> 1.1, gated by the helper's reported version (the client sends DirectRoutes only to a helper whose reply reports >= 1.1, and only after a successful ConfigureLink on it; a 1.0 helper answers unknown verb to ConfigureLink and the client runs mesh-only with one Info-level line). MeshPeerSchemaVersion STAYS 1 (R12): BuildPlan skips any peer whose stamp differs (pkg/mesh/plan.go:188), so a bump would blackhole every new node from every old reader; Endpoint is still written for every node, so an old reader programs the tunnel exactly as today. The utun route for a peer /24 is NEVER removed (R14): the direct path is two more-specific /25 gateway routes over the Thunderbolt enX plus an on-link host route to the peer's link address, so when the cable goes the kernel deletes the interface-bound routes and pod traffic falls back to the utun /24 with no k3sm code in the path (no RTM_CHANGE; up = host route then /25s, down = /25s then host route). Addresses are derived, never allocated (R4): LinkIP(idx, port) is the one pure function in apis/net/v1alpha1 over the RFC 3927 reserved /24s of 169.254/16, and netd re-validates it root-side for the local address AND every gateway. TunnelMSS stays 1340 for every cross-node path and TSO/LRO are disabled on the Thunderbolt enX (R15). bridge0 ownership is member-only (R10): every Thunderbolt hardware port is removed from bridge0 as a member, re-removed on configd re-add, restored by k3sm link reset/uninstall; the bridge itself and non-Thunderbolt members are never touched. Rollout: any restart order is safe, server first for the feature; io.k3sm.netd restarts first on each node; the mixed-version lab rung (one Mac old, one new, cable live) is green before M17.2 merges."
+    note: "darwin-net's slice of the M17 program (encoded from the milestone plan's research findings and binding resolutions; this block re-derives nothing). M17 adds direct links: a point-to-point Thunderbolt cable between two cluster Macs that k3sm discovers, addresses, routes over and prefers; this repo owns the enumeration (pkg/linkenum), the link events (pkg/linkwatch), the root-helper link verbs, and the mesh's choice of the cable as a kernel route. The named exception covers TWO contract surfaces and nothing else: (1) the mesh endpoint/route protocol across nodes — MeshPeerSpec gains the additive Endpoints[] candidate list and a direct peer gets gateway routes over the cable; AllowedIPs is unchanged; (2) the additive k3sm-netd helper IPC minor bump 1.0 -> 1.1, gated by the helper's reported version (the client sends DirectRoutes only to a helper whose reply reports >= 1.1, and only after a successful ConfigureLink on it; a 1.0 helper answers unknown verb to ConfigureLink and the client runs mesh-only with one Info-level line). MeshPeerSchemaVersion STAYS 1: BuildPlan skips any peer whose stamp differs (pkg/mesh/plan.go:188), so a bump would blackhole every new node from every old reader; Endpoint is still written for every node, so an old reader programs the tunnel exactly as today. The utun route for a peer /24 is NEVER removed: the direct path is two more-specific /25 gateway routes over the Thunderbolt enX plus an on-link host route to the peer's link address, so when the cable goes the kernel deletes the interface-bound routes and pod traffic falls back to the utun /24 with no k3sm code in the path (no RTM_CHANGE; up = host route then /25s, down = /25s then host route). Addresses are derived, never allocated: LinkIP(idx, port) is the one pure function in apis/net/v1alpha1 over the RFC 3927 reserved /24s of 169.254/16, and netd re-validates it root-side for the local address AND every gateway. TunnelMSS stays 1340 for every cross-node path and TSO/LRO are disabled on the Thunderbolt enX. bridge0 ownership is member-only: every Thunderbolt hardware port is removed from bridge0 as a member, re-removed on configd re-add, restored by k3sm link reset/uninstall; the bridge itself and non-Thunderbolt members are never touched. Rollout: any restart order is safe, server first for the feature; io.k3sm.netd restarts first on each node; the mixed-version lab rung (one Mac old, one new, cable live) is green before M17.2 merges."
     subphases:
       - id: M17.2
         title: linkenum + linkwatch + the netd link verbs + the mesh's direct routes
@@ -385,7 +384,7 @@ phases:
             desc: "pkg/linkenum — exec-only Thunderbolt port enumeration, run unprivileged as _k3sm: /usr/sbin/system_profiler SPThunderboltDataType -json + /usr/sbin/networksetup -listallhardwareports (plain executables by absolute path, no SPI, no cgo) joined exactly as F3 describes, plus ibv_devices (exec, parsed) for the RDMA device, behind a swappable interface with recorded-fixture canaries per macOS build (the symbol-canary idiom for text formats). Yields []Port{Iface, PortOrdinal, DomainUUID, PeerDomainUUID, SpeedGbps, RDMADevice}; RDMADevice = rdma_<iface> iff ibv_devices lists it. A port maps to a Thunderbolt hardware port ONLY by the networksetup `Thunderbolt N` hardware-port name, never by interface name; a deleted Thunderbolt Bridge service yields a NoThunderboltService condition; state is keyed by DomainUUID, never by a cached enX name. This is the SINGLE HardwarePorts implementation netd (root-side validation) and k3sm (pairing trust decision, the DirectLink writer) both call — production is its own networksetup parse, tests inject. No librdma link in any k3sm.io module at v1, and infiniband/verbs.h is barred from this repo."
           - id: M17.2-d2
             done: true  # 2026-10-05 — pkg/linkwatch (86d4e76): LinkEvents with the mandatory 2 s Poller and a best-effort read-only PF_ROUTE RouteReader, merged and debounced 500 ms; Gone is its own event; pinned over a fake clock and lister (TestPollerReportsStateChangesAndVanishings, TestDebounceCoalescesABurstAndDropsRepeats); wired into mesh.Watcher.WatchLinks (TestLinkEventsTriggerTheReconcile); a cable pull leaves enX IFF_UP|IFF_RUNNING and PF_ROUTE silent, so the poll now also reads the carrier with an unprivileged SIOCGIFMEDIA (IFM_AVALID+IFM_ACTIVE; no media report = flags decide; a per-interface read error is logged once and spares the rest) and reports the pull within one poll (TestPollReportsCarrierLoss)
-            desc: "pkg/linkwatch — a consumer-defined LinkEvents interface with two implementations: a MANDATORY 2 s net.Interfaces() flag poll (primary, cheap, pure Go) and an unprivileged PF_ROUTE reader of RTM_IFINFO/RTM_NEWADDR/RTM_DELADDR as the latency optimisation (writes need root; reads do not). Events are debounced 500 ms and call the same Reconcile the MeshPeer informer calls; the 30 s resync stays the backstop. An interface that VANISHES is RemoveLink + re-ConfigureLink on reappearance, never a flag flip. If S1 shows PF_ROUTE silent for a Thunderbolt enX, the poll is the only source (R8)."
+            desc: "pkg/linkwatch — a consumer-defined LinkEvents interface with two implementations: a MANDATORY 2 s net.Interfaces() flag poll (primary, cheap, pure Go) and an unprivileged PF_ROUTE reader of RTM_IFINFO/RTM_NEWADDR/RTM_DELADDR as the latency optimisation (writes need root; reads do not). Events are debounced 500 ms and call the same Reconcile the MeshPeer informer calls; the 30 s resync stays the backstop. An interface that VANISHES is RemoveLink + re-ConfigureLink on reappearance, never a flag flip. If S1 shows PF_ROUTE silent for a Thunderbolt enX, the poll is the only source."
           - id: M17.2-d3
             done: true  # 2026-10-05 — netd (82d3a5f): VerbConfigureLink/VerbRemoveLink, ConfigureMeshArgs.DirectRoutes validated in full then applied as one plan, minor 1.1 with the daemon version on every reply; root-side derivation of the link address and every gateway (TestGatewayDerivedFromPeerPodCIDR, TestConfigureLinkValidatesRootSide); bridge0 member-only removal, /32 alias, -tso/-lro with a TSO4/TSO6/LRO read-back, host route, rollback, start-up sweep of the reserved halves (TestApplier*); client gate (TestClientNeverSendsDirectRoutesToOldHelper)
             desc: "netd — two additive verbs and an atomic route set. ConfigureLink{Iface, PortOrdinal, LinkIP (omitempty, a cross-check only), PeerLinkIP (optional, the first-contact host route)}: bridge0 `deletem` of the member (an absent member is success; membership read back), the /32 alias (the utun alias form), TSO/LRO off (-tso4 -tso6 -lro), the on-link host route to the peer's link address (-interface enX), then a kernel read-back of the alias and host route before routeReady is reported; a failed member removal leaves no alias behind (never half-configured). RemoveLink{Iface}: removes the alias and routes and restores bridge membership. ConfigureMeshArgs grows DirectRoutes[]{PeerPodCIDR, Gateway, Iface}, validated in full then applied all-or-nothing in handleConfigureMesh so the route set stays one atomic authority. Protocol minor 1.0 -> 1.1, the daemon's version carried in its reply. Root-side validation through pkg/linkenum's HardwarePorts: the interface must map to a `Thunderbolt N` hardware port; LinkIP is recomputed as LinkIP(idxOf(NodePodCIDR), N-1) from the identity netd adopted at the first ConfigureMesh (the client's value is only a cross-check); every gateway must equal LinkIP(idxOf(PeerPodCIDR), p) for some p, so a compromised _k3sm client cannot redirect a peer's pods to an arbitrary cable; each PeerPodCIDR is a /24 inside the aggregate and not the node's own; at most 8 links. Startup reconcile removes any alias or route in the reserved halves netd does not own (crash-safe, idempotent). Every ConfigureLink/RemoveLink/member change is an os_log line under io.k3sm.netd."
@@ -408,7 +407,7 @@ phases:
 
 # darwin-net — Phase roadmap
 
-> Per-repo slice of the k3sm milestones (workspace matrix: `../../ROADMAP.md`; product design:
+> Per-repo slice of the k3sm milestones (product design:
 > `../../k3sm/docs/DESIGN.md` §5b). The YAML frontmatter above is **authoritative**; this prose
 > mirrors it. Status: ✅ done · 🟡 in-progress · ⛔ blocked · ⬜ todo.
 
@@ -712,12 +711,12 @@ kept honest (not silent) by carrying darwin-net's **one** real obligation.
 
 **Cross-repo deps:** `k3sm:M8.0` (the S1 spike, whose findings file carries this entry's evidence) +
 `runtimed:M8.2` (the `allow_internet_egress` d2 profile the S1 download runs under). *Re-scoped
-2026-08-29, operator-directed per m8-plan R21 — no golden fixture consumes an address set.*
+2026-08-29, operator-directed — no golden fixture consumes an address set.*
 
 ### M8.1 — documented egress-datapath address set (PF-future input) + the S1 verification obligation ⬜
 **Deliverables**
 - ⬜ `M8.1-d1` darwin-net still has **no product work** in M8. The obligation is re-scoped
-  (2026-08-29, operator-directed per **m8-plan R21** — per-IP SBPL scoping does not compile on macOS 26,
+  (2026-08-29, operator-directed — per-IP SBPL scoping does not compile on macOS 26,
   so no golden fixture consumes an address set): **DOCUMENT** the production egress datapath's
   **host-listener address set** (DNS shim → Service-proxy dialer → egress: the VIPs, the pod's lo0 alias,
   the mesh-egress /32) as the named input to the **FUTURE network-layer (PF) egress enforcement item**
@@ -823,13 +822,13 @@ question (and a possible new `netd` route-verb), and cross-node routing — a NA
 **not yet a cross-node Service backend**. M2 deps `apis:M2.1`; M5 deps `apis:M5.1`.
 
 ## M11 — Linux containers & multi-arch (darwin-net slice) ⬜
-First-class design work, upgraded from M5's "same-node open question" prose (`docs/m11-plan.md`
-§M11.3 authoritative; spike **S5** supplies the empirical inputs). **Hard cut** — a new backend
+First-class design work, upgraded from M5's "same-node open question" prose (the milestone plan's
+§M11.3 governs; spike **S5** supplies the empirical inputs). **Hard cut** — a new backend
 branch in the existing `podnet.Backend` fork; nothing touches MeshPeer/AllowedIPs (that would be a
 named exception, explicitly out of M11).
 
 ### M11.3 — vm-pod identity, reachability, attribution, trust ceiling ⬜
-**Cross-repo dep:** `apis:M11.1` (the Health lease report). **BINDING decisions encoded here**
+**Cross-repo dep:** `apis:M11.1` (the Health lease report). **Decisions encoded here**
 (fed by S5): the agent-Health lease is the **single live-address authority** for a vm pod; the
 Service-backend posture (same-node documented ceiling vs a routed bypass of vmnet's source-NAT —
 which breaks symmetric AllowedIPs, so cross-node never "just works"); the probes/port-forward
@@ -845,8 +844,7 @@ d3 attribution with a lease-change liveness contract; d4 the network-trust ceili
 
 ## M17 — Direct links (darwin-net slice) 🟡
 A Thunderbolt cable between two cluster Macs becomes a discovered, addressed, preferred data path
-(`docs/m17-plan.md` authoritative; §The shape 1 and 3, §Seams, R4, R8, R10, R12–R15 are the
-inputs). **Phased (named exception: wireguard MeshPeer protocol / AllowedIPs change)**, claimed for
+(encoded from the milestone plan). **Phased (named exception: wireguard MeshPeer protocol / AllowedIPs change)**, claimed for
 two surfaces only: the mesh endpoint/route protocol across nodes (the additive `Endpoints[]`
 candidates, the direct gateway routes; AllowedIPs unchanged), and the additive `k3sm-netd` helper
 IPC minor bump 1.0 → 1.1, gated by the helper's reported version. **`MeshPeerSchemaVersion` stays
