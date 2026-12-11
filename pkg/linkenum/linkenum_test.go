@@ -55,20 +55,20 @@ func fixtureRun(t *testing.T, sp, ns, ibv string) CommandFunc {
 }
 
 const (
-	studioUUID = "00000000-0000-4000-8000-0000000000"
-	laptopUUID = "00000000-0000-4000-8000-0000000000"
+	desktopUUID  = "00000000-0000-4000-8000-0000000000"
+	portableUUID = "00000000-0000-4000-8000-0000000000"
 )
 
 // TestPortsFromRecordedFixtures is the format canary: each case is a recorded
 // shape of the three outputs, and the joined ports must come out exactly.
 func TestPortsFromRecordedFixtures(t *testing.T) {
-	studio := func(cabledReceptacle3 string, rdma map[int]bool) []Port {
+	desktop := func(cabledReceptacle3 string, rdma map[int]bool) []Port {
 		var ports []Port
 		for r := 1; r <= 6; r++ {
 			p := Port{
 				Iface:       "en" + string(rune('0'+r+1)),
 				PortOrdinal: r - 1,
-				DomainUUID:  studioUUID + "0" + string(rune('0'+r)),
+				DomainUUID:  desktopUUID + "0" + string(rune('0'+r)),
 				SpeedGbps:   40,
 			}
 			if r == 3 {
@@ -89,45 +89,45 @@ func TestPortsFromRecordedFixtures(t *testing.T) {
 	}{
 		{
 			name: "six-port desktop, nothing cabled",
-			sp:   "system_profiler-studio-6port-uncabled.json", ns: "networksetup-studio.txt", ibv: "ibv_devices-empty.txt",
-			want: studio("", nil),
+			sp:   "system_profiler-desktop-6port-uncabled.json", ns: "networksetup-desktop.txt", ibv: "ibv_devices-empty.txt",
+			want: desktop("", nil),
 		},
 		{
 			// Receptacle 4 carries a display (no domain of its own): it is not a
-			// peer. Receptacle 3 is cabled to the laptop.
+			// peer. Receptacle 3 is cabled to the portable.
 			name: "six-port desktop, one Mac and one display cabled",
-			sp:   "system_profiler-studio-6port-cabled.json", ns: "networksetup-studio.txt", ibv: "ibv_devices-empty.txt",
-			want: studio(laptopUUID+"11", nil),
+			sp:   "system_profiler-desktop-6port-cabled.json", ns: "networksetup-desktop.txt", ibv: "ibv_devices-empty.txt",
+			want: desktop(portableUUID+"11", nil),
 		},
 		{
 			name: "six-port desktop with RDMA devices listed",
-			sp:   "system_profiler-studio-6port-cabled.json", ns: "networksetup-studio.txt", ibv: "ibv_devices-rdma.txt",
-			want: studio(laptopUUID+"11", map[int]bool{2: true, 3: true}),
+			sp:   "system_profiler-desktop-6port-cabled.json", ns: "networksetup-desktop.txt", ibv: "ibv_devices-rdma.txt",
+			want: desktop(portableUUID+"11", map[int]bool{2: true, 3: true}),
 		},
 		{
 			name: "six-port desktop, ibv_devices missing",
-			sp:   "system_profiler-studio-6port-cabled.json", ns: "networksetup-studio.txt", ibv: "",
-			want: studio(laptopUUID+"11", nil),
+			sp:   "system_profiler-desktop-6port-cabled.json", ns: "networksetup-desktop.txt", ibv: "",
+			want: desktop(portableUUID+"11", nil),
 		},
 		{
-			name: "two-port laptop, nothing cabled",
-			sp:   "system_profiler-laptop-2port-uncabled.json", ns: "networksetup-laptop.txt", ibv: "ibv_devices-empty.txt",
+			name: "two-port portable, nothing cabled",
+			sp:   "system_profiler-portable-2port-uncabled.json", ns: "networksetup-portable.txt", ibv: "ibv_devices-empty.txt",
 			want: []Port{
-				{Iface: "en1", PortOrdinal: 0, DomainUUID: laptopUUID + "11", SpeedGbps: 40},
-				{Iface: "en2", PortOrdinal: 1, DomainUUID: laptopUUID + "12", SpeedGbps: 40},
+				{Iface: "en1", PortOrdinal: 0, DomainUUID: portableUUID + "11", SpeedGbps: 40},
+				{Iface: "en2", PortOrdinal: 1, DomainUUID: portableUUID + "12", SpeedGbps: 40},
 			},
 		},
 		{
-			name: "two-port laptop cabled to the desktop's receptacle 3",
-			sp:   "system_profiler-laptop-2port-cabled.json", ns: "networksetup-laptop.txt", ibv: "ibv_devices-empty.txt",
+			name: "two-port portable cabled to the desktop's receptacle 3",
+			sp:   "system_profiler-portable-2port-cabled.json", ns: "networksetup-portable.txt", ibv: "ibv_devices-empty.txt",
 			want: []Port{
-				{Iface: "en1", PortOrdinal: 0, DomainUUID: laptopUUID + "11", PeerDomainUUID: studioUUID + "03", SpeedGbps: 40},
-				{Iface: "en2", PortOrdinal: 1, DomainUUID: laptopUUID + "12", SpeedGbps: 40},
+				{Iface: "en1", PortOrdinal: 0, DomainUUID: portableUUID + "11", PeerDomainUUID: desktopUUID + "03", SpeedGbps: 40},
+				{Iface: "en2", PortOrdinal: 1, DomainUUID: portableUUID + "12", SpeedGbps: 40},
 			},
 		},
 		{
 			name: "no Thunderbolt hardware port listed",
-			sp:   "system_profiler-laptop-2port-uncabled.json", ns: "networksetup-no-thunderbolt.txt", ibv: "ibv_devices-empty.txt",
+			sp:   "system_profiler-portable-2port-uncabled.json", ns: "networksetup-no-thunderbolt.txt", ibv: "ibv_devices-empty.txt",
 			wantErr: ErrNoThunderboltService,
 		},
 	}
@@ -158,8 +158,8 @@ func TestHardwarePortsMapsOnlyThunderboltNames(t *testing.T) {
 		file string
 		want map[string]int
 	}{
-		{"networksetup-studio.txt", map[string]int{"en2": 1, "en3": 2, "en4": 3, "en5": 4, "en6": 5, "en7": 6}},
-		{"networksetup-laptop.txt", map[string]int{"en1": 1, "en2": 2}},
+		{"networksetup-desktop.txt", map[string]int{"en2": 1, "en3": 2, "en4": 3, "en5": 4, "en6": 5, "en7": 6}},
+		{"networksetup-portable.txt", map[string]int{"en1": 1, "en2": 2}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {
