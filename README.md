@@ -14,7 +14,7 @@ plugin combined, built without a dependency on a container network namespace.
 k3sm is built from four Go repositories. [`apis`](https://github.com/k3sm-io/apis) holds the
 shared gRPC and CRD types and depends on nothing else. `darwin-net` and
 [`runtimed`](https://github.com/k3sm-io/runtimed) each import `apis` and build independently of
-each other — `darwin-net` handles pod networking, `runtimed` handles the sandboxed process
+each other: `darwin-net` handles pod networking, `runtimed` handles the sandboxed process
 runtime. [`k3sm`](https://github.com/k3sm-io/k3sm) imports both to assemble the control plane, the
 node agent, and the CLI into one binary.
 
@@ -31,10 +31,10 @@ around.
 | Package | What it does |
 |---|---|
 | [`pkg/podnet`](pkg/podnet) | IP-per-pod allocation: carves each node's `/24` out of the cluster pod CIDR, hands out `/32` addresses, and plumbs them onto `lo0`. Implements `PodNetwork`, the seam the runtime calls on pod setup and teardown. Also selects the guest-networking path for VM-backed pods. |
-| [`pkg/proxy`](pkg/proxy) | The userspace Service proxy — one listening socket per ClusterIP:port, bound on a dedicated `lo0` alias, plus a NodePort listener where a port declares one. Load-balances to Ready backends from the Services and EndpointSlices APIs, with ClientIP session affinity and a NetworkPolicy L4 subset (see "NetworkPolicy" below). |
+| [`pkg/proxy`](pkg/proxy) | The userspace Service proxy: one listening socket per ClusterIP:port, bound on a dedicated `lo0` alias, plus a NodePort listener where a port declares one. Load-balances to Ready backends from the Services and EndpointSlices APIs, with ClientIP session affinity and a NetworkPolicy L4 subset (see "NetworkPolicy" below). |
 | [`pkg/mesh`](pkg/mesh) | A WireGuard mesh over a root-created `utun` that routes (never NATs) pod traffic between nodes. Peers, endpoints, and pod CIDRs come from the `MeshPeer` CRD in `apis`, watched and reconciled continuously. It also probes the peers on a direct Thunderbolt link with ICMP echoes (every 5 s, dead after 3 misses), so a cable whose far end sleeps or hangs is noticed. |
 | [`pkg/dns`](pkg/dns) | Pod DNS: the pure-Go reference resolver (`ndots`/search-domain expansion) that the `getaddrinfo` shim mirrors, the per-pod DNS config the shim consumes, and `/etc/resolv.conf` rendering for Linux VM guests. |
-| [`pkg/ingress`](pkg/ingress) | An in-process L7 HTTP(S) reverse proxy fronting the ClusterIP VIPs the Service proxy already owns — host/path routing, in-memory-only TLS termination, no bundled Traefik or nginx binary. |
+| [`pkg/ingress`](pkg/ingress) | An in-process L7 HTTP(S) reverse proxy fronting the ClusterIP VIPs the Service proxy already owns: host/path routing, in-memory-only TLS termination, no bundled Traefik or nginx binary. |
 | [`pkg/netbind`](pkg/netbind) | The shared listener-bind seam used by the Service proxy and the ingress proxy: bind directly, or ask the root daemon to bind and adopt the resulting socket over `SCM_RIGHTS`. |
 | [`pkg/netd`](pkg/netd) | The logic of the root network daemon: `lo0` alias management, the WireGuard `utun` and its routes, and privileged port binds, plus the interconnect aliases on `bridge0`. See "Privilege split" below. |
 | [`pkg/linkenum`](pkg/linkenum) | Enumerates a Mac's Thunderbolt ports for the interconnect reporter: each receptacle, the network interface it presents as, the domain at each end of a cable, and the RDMA device a port carries. Unprivileged, exec-only, no cgo. |
@@ -50,8 +50,8 @@ macOS requires root for `lo0` alias creation, `utun` device creation, and bindin
 1024. The mesh loads no `pf` rule; on teardown it only flushes the `io.k3sm.mesh` anchor an older
 release may have loaded. `pkg/netd` is the only component in this repository that performs those
 operations. It ships as a library, not a standalone binary: in deployment the single `k3sm` binary
-re-execs itself in a "netd" mode and imports `netd.Server` to run it. Everything else —
-`pkg/podnet`, `pkg/proxy`, `pkg/mesh`, `pkg/ingress` — runs as an unprivileged user and reaches the
+re-execs itself in a "netd" mode and imports `netd.Server` to run it. Everything else,
+`pkg/podnet`, `pkg/proxy`, `pkg/mesh`, `pkg/ingress`, runs as an unprivileged user and reaches the
 daemon over a Unix socket when it needs a privileged operation.
 
 The protocol (`pkg/netd/wire`) is a closed, versioned set of verbs: `EnsureAlias`,
@@ -83,7 +83,7 @@ it re-derives and re-validates every parameter (CIDR containment, route sets, po
 against the same logic in `pkg/podnet` and `pkg/mesh`, then renders the privileged artifacts
 itself. Every connection is authenticated at accept time by peer credential (`LOCAL_PEERCRED`)
 against the authorized service user; anything else is closed. The only file descriptor that ever
-crosses the socket is the listening socket `BindPort` hands back to its caller over `SCM_RIGHTS` —
+crosses the socket is the listening socket `BindPort` hands back to its caller over `SCM_RIGHTS`:
 no descriptor is ever accepted inbound.
 
 Each unprivileged consumer keeps a direct, non-daemon implementation of its own seam for a
@@ -93,7 +93,7 @@ constructor option.
 ## NetworkPolicy: what is actually enforced
 
 `pkg/proxy` implements a NetworkPolicy ingress subset at its own accept paths. Because it evaluates
-after the routing table picks a backend, it can only see traffic that transits a Service VIP — once
+after the routing table picks a backend, it can only see traffic that transits a Service VIP: once
 a pod has its own routable IP, direct pod-to-pod traffic (including all headless and StatefulSet
 traffic, which resolves to pod IPs rather than a VIP) bypasses the proxy entirely and is not
 covered. `ipBlock` peers, all egress rules, named ports, port ranges, and the rule's protocol field
@@ -143,6 +143,6 @@ Shared types and CRDs used by this repo live in
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow. Every commit must carry a
-`Signed-off-by` line certifying the [Developer Certificate of Origin](DCO) — add it with
+`Signed-off-by` line certifying the [Developer Certificate of Origin](DCO): add it with
 `git commit -s`. Licensed under the [Apache License 2.0](LICENSE); see also
 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md).
