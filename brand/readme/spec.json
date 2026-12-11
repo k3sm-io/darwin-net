@@ -1,0 +1,122 @@
+{
+  "palette": "github-slate",
+  "palette_overrides": {
+    "bg": "#0a0b0d",
+    "card": "#101216",
+    "subcard": "#161920",
+    "chip": "#1a1d24",
+    "border": "#23262c",
+    "border_light": "#454a53",
+    "fg": "#f3f4f6",
+    "muted": "#9aa1a9",
+    "dim": "#6b7177",
+    "cyan": "#7d97ff",
+    "blue": "#6f88fe",
+    "violet": "#b9c5ff",
+    "teal": "#4cc287",
+    "amber": "#e0a33e",
+    "coral": "#c9302c"
+  },
+  "attribution": false,
+  "divider": true,
+  "hero": {
+    "wordmark": "k3sm darwin-net",
+    "eyebrow": "USERSPACE POD NETWORKING  \u00b7  MACOS",
+    "mark": {
+      "svg_file": "../k3sm-mark-flutter.svg",
+      "preserve_colors": true,
+      "tile_from": "#070d3d",
+      "tile_to": "#05092b",
+      "tile_border": "#3a4380"
+    },
+    "headline": [
+      "Pod networking on macOS.",
+      "No network namespaces."
+    ],
+    "headline_second_accent": "cyan",
+    "subtitle": [
+      "Loopback /32 IP-per-pod on lo0, Service proxy, WireGuard mesh.",
+      "Clang DYLD DNS/bind interposition shim for native Darwin pods."
+    ],
+    "chips": [
+      {
+        "label": "lo0 /32 Per Pod",
+        "accent": "cyan"
+      },
+      {
+        "label": "WireGuard Mesh",
+        "accent": "blue"
+      },
+      {
+        "label": "DYLD DNS Shim",
+        "accent": "teal"
+      }
+    ],
+    "schematic": {
+      "title": "USERSPACE DATAPATH",
+      "left": {
+        "title": "SHIM",
+        "sub": "dyld hook"
+      },
+      "center": {
+        "title": "NETD",
+        "sub1": "lo0 /32",
+        "sub2": "svc proxy"
+      },
+      "right": {
+        "title": "MESH",
+        "sub": "wireguard"
+      },
+      "status": "PodNetwork seam \u00b7 zero netns",
+      "status_accent": "teal",
+      "status_pulse": true
+    },
+    "alt": "k3sm darwin-net -- Pod networking on macOS. No network namespaces."
+  },
+  "nav": [
+    {
+      "label": "Build Order",
+      "url": "#where-this-fits-in-the-build",
+      "accent": "cyan"
+    },
+    {
+      "label": "Packages",
+      "url": "#packages",
+      "accent": "blue"
+    },
+    {
+      "label": "Egress Datapath",
+      "url": "docs/EGRESS-DATAPATH.md",
+      "accent": "teal"
+    },
+    {
+      "label": "DNS Shim",
+      "url": "shim/getaddrinfo_shim.c",
+      "accent": "amber"
+    }
+  ],
+  "cards": [
+    {
+      "eyebrow": "INTERPOSITION  \u00b7  CLANG DYLIB",
+      "title": "DNS, Bind & Egress Shim",
+      "accent": "cyan",
+      "url": "shim/getaddrinfo_shim.c",
+      "lines": [
+        "Interposes getaddrinfo, bind, and connect inside",
+        "pods for cluster DNS, pod IP binds, and mesh egress."
+      ],
+      "footer": "SHIM/GETADDRINFO_SHIM.C  \u00b7  ZERO CGO"
+    },
+    {
+      "eyebrow": "REFERENCE  \u00b7  CITED FROM CODE",
+      "title": "Egress Datapath & Packages",
+      "accent": "teal",
+      "url": "docs/EGRESS-DATAPATH.md",
+      "lines": [
+        "Records host listeners, addresses, and PodNetwork",
+        "boundaries across Service proxy and WireGuard mesh."
+      ],
+      "footer": "DOCS/EGRESS-DATAPATH.MD"
+    }
+  ]
+}

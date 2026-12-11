@@ -1,3 +1,23 @@
+<!-- markframe:start -->
+<p align="center">
+  <img src="./brand/readme/hero.svg" width="100%" alt="k3sm darwin-net -- Pod networking on macOS. No network namespaces."/>
+</p>
+
+<p align="center">
+  <a href="#where-this-fits-in-the-build"><img src="./brand/readme/nav-build-order.svg" alt="Build Order"/></a>&nbsp;
+  <a href="#packages"><img src="./brand/readme/nav-packages.svg" alt="Packages"/></a>&nbsp;
+  <a href="docs/EGRESS-DATAPATH.md"><img src="./brand/readme/nav-egress-datapath.svg" alt="Egress Datapath"/></a>&nbsp;
+  <a href="shim/getaddrinfo_shim.c"><img src="./brand/readme/nav-dns-shim.svg" alt="DNS Shim"/></a>
+</p>
+
+<p align="center">
+  <a href="shim/getaddrinfo_shim.c"><img src="./brand/readme/card-dns-bind-egress-shim.svg" width="48.8%" alt="DNS, Bind &amp; Egress Shim"/></a>&nbsp;
+  <a href="docs/EGRESS-DATAPATH.md"><img src="./brand/readme/card-egress-datapath-packages.svg" width="48.8%" alt="Egress Datapath &amp; Packages"/></a>
+</p>
+
+---
+<!-- markframe:end -->
+
 # darwin-net
 
 `darwin-net` is the pod-networking module of [k3sm](https://github.com/k3sm-io/k3sm), a
