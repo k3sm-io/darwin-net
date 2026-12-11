@@ -46,7 +46,7 @@ func TestMergeDNSConfig(t *testing.T) {
 	}{
 		{
 			// Under-cap append: a single pod search lands after the cluster ones.
-			// ndots:0 is treated as unset, so the cluster default is kept (B20b).
+			// ndots:0 is treated as unset, so the cluster default is kept.
 			name:        "under-cap append, ndots:0 keeps cluster default",
 			searches:    []string{"corp.internal"},
 			ndots:       0,

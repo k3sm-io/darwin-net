@@ -20,6 +20,6 @@ go.work.sum
 .vscode/
 
 # Lab-tier recurrence evidence is held by the maintainer, never committed (hack/lab/runs/README.md).
-hack/acceptance/.b350-evidence/
+hack/acceptance/.mtu-mss-audit-evidence/
 
 /.ci/

@@ -1,6 +1,6 @@
 /*
  * bindcases.c — the table-driven bind() case harness behind
- * hack/acceptance/B216.sh.
+ * hack/acceptance/bind-interpose.sh.
  *
  * It walks a TABLE OF SOCKADDR SHAPES, calls bind(2) on each, and prints what
  * the kernel actually ended up with:
@@ -209,7 +209,7 @@ static const size_t nconncases = sizeof conncases / sizeof conncases[0];
 /* The port dialled on the two TEST-NET destinations. Nothing is ever sent to it
  * (every case using it is SOCK_DGRAM, where connect(2) is a pcb-local
  * operation), so any port does; a fixed one keeps the output stable. */
-#define B218_DEAD_PORT 9999
+#define K3SM_CONNECT_SOURCE_PINNING_DEAD_PORT 9999
 
 /*
  * run_connect_cases opens one loopback listener for the DST_LIVE cases, walks
@@ -283,7 +283,7 @@ static int run_connect_cases(const char *unixdir, const char *in_dst, const char
                 d->sin_port = la.sin_port;
                 d->sin_addr = la.sin_addr;
             } else {
-                d->sin_port = htons(B218_DEAD_PORT);
+                d->sin_port = htons(K3SM_CONNECT_SOURCE_PINNING_DEAD_PORT);
                 d->sin_addr = c->dst == DST_IN ? in_a : out_a;
             }
             dlen = (socklen_t)sizeof *d;
@@ -291,13 +291,13 @@ static int run_connect_cases(const char *unixdir, const char *in_dst, const char
             struct sockaddr_in6 *d6 = (struct sockaddr_in6 *)&ds;
             d6->sin6_family = AF_INET6;
             d6->sin6_len = (unsigned char)sizeof *d6;
-            d6->sin6_port = htons(B218_DEAD_PORT);
+            d6->sin6_port = htons(K3SM_CONNECT_SOURCE_PINNING_DEAD_PORT);
             d6->sin6_addr = in6addr_loopback;
             dlen = (socklen_t)sizeof *d6;
         } else {
             struct sockaddr_un *un = (struct sockaddr_un *)&ds;
             un->sun_family = AF_UNIX;
-            snprintf(un->sun_path, sizeof un->sun_path, "%s/b218-%zu.sock", unixdir, i);
+            snprintf(un->sun_path, sizeof un->sun_path, "%s/connect-%zu.sock", unixdir, i);
             un->sun_len = (unsigned char)sizeof *un;
             dlen = (socklen_t)sizeof *un;
         }
@@ -413,7 +413,7 @@ static int run_interconnect_cases(unsigned base, const char *cluster_dst, const 
             sa.sin_addr.s_addr = c->op == IC_BIND_IC ? icip_a.s_addr : htonl(INADDR_ANY);
             rc = bind(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof sa);
         } else {
-            sa.sin_port = htons(B218_DEAD_PORT);
+            sa.sin_port = htons(K3SM_CONNECT_SOURCE_PINNING_DEAD_PORT);
             sa.sin_addr = c->op == IC_DIAL_CLUSTER ? cl_a : c->op == IC_DIAL_OUT ? out_a : ic_a;
             rc = connect(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof sa);
         }
@@ -505,7 +505,7 @@ int main(int argc, char **argv) {
         } else {
             struct sockaddr_un *un = (struct sockaddr_un *)&ss;
             un->sun_family = AF_UNIX;
-            snprintf(un->sun_path, sizeof un->sun_path, "%s/b216-%zu.sock", unixdir, i);
+            snprintf(un->sun_path, sizeof un->sun_path, "%s/bind-%zu.sock", unixdir, i);
             un->sun_len = (unsigned char)sizeof *un;
             (void)unlink(un->sun_path);
             slen = (socklen_t)sizeof *un;

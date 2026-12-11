@@ -1660,7 +1660,7 @@ static void k3sm_bind_trace(const char *fmt, ...) __attribute__((format(printf, 
  * and a pod whose binary never loaded the dylib), so an unexplained EADDRINUSE
  * localizes to "the shim never ran" vs "the shim declined this bind".
  *
- * WORDING IS COUPLED: hack/acceptance/B216.sh parses these lines to read which
+ * WORDING IS COUPLED: hack/acceptance/bind-interpose.sh parses these lines to read which
  * branch fired, the same private-log coupling the DNS differential carries.
  * Reword a line and update the gate in the same change.
  */
