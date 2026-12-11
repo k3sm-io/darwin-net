@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# darwin-net B350 acceptance gate: the MTU/MSS audit for the skywalk GSO panic.
+# darwin-net mtu-mss-audit acceptance gate: the MTU/MSS audit for the skywalk GSO panic.
 #
 # ==== THE AUDIT =============================================================
 #
@@ -50,55 +50,55 @@
 # ==== THE RUNGS =============================================================
 #
 #   CI TIER (default; no privileges, no cluster)
-#   b350.0  BLOCKING  this gate parses (`bash -n`).
-#   b350.1  BLOCKING  the mesh loads no pf rule, grepped from non-test Go under
+#   mtu-mss-audit.0  BLOCKING  this gate parses (`bash -n`).
+#   mtu-mss-audit.1  BLOCKING  the mesh loads no pf rule, grepped from non-test Go under
 #                     pkg/: every line naming "pfctl" is exactly the teardown
 #                     flush `"pfctl", "-a", PFAnchor, "-F", "all"` (no rule
 #                     load, no -f, no -e/-E), at least one such line exists, and
 #                     the removed loaders LoadPFAnchor and PFMSSClampRule are
 #                     absent.
-#   b350.2  BLOCKING  audit facts that stay true:
+#   mtu-mss-audit.2  BLOCKING  audit facts that stay true:
 #                     a) no non-test source renders a UDP scrub;
 #                     b) no non-test source renders a pf rule on lo0;
 #                     c) config.go documents the expected tunnel MSS as
 #                        `TunnelMSS = MTU - tcpIPv4HeaderBytes`.
-#   b350.3  BLOCKING  the Go gates run green: TestMeshLoadsNoPFAnchor (every
+#   mtu-mss-audit.3  BLOCKING  the Go gates run green: TestMeshLoadsNoPFAnchor (every
 #                     command bring-up plumbing and teardown spawn, recorded
 #                     through the device's command seam) and
 #                     TestMeshSourceRunsNoPFLoad (the AST-level scan).
 #
 #   LAB TIER (K3SM_LAB=1, root, a joined node). SKIPS LOUDLY otherwise; a SKIP
 #   is never a pass.
-#   b350.L1 BLOCKING  pfctl answers (`pfctl -s info` prints a Status line), so
+#   mtu-mss-audit.L1 BLOCKING  pfctl answers (`pfctl -s info` prints a Status line), so
 #                     an empty anchor read below is not a pfctl failure.
-#   b350.L2 WARN      `pfctl -a io.k3sm.mesh -s rules` is empty. Nothing loads
+#   mtu-mss-audit.L2 WARN      `pfctl -a io.k3sm.mesh -s rules` is empty. Nothing loads
 #                     the anchor now; rules found here are an older release's
 #                     inert clamp that the teardown or uninstall flush has not
 #                     reached yet, so they are reported, never failed.
-#   b350.L3 EVIDENCE  netstat -i, ifconfig <utun>, the route tables, pf status,
+#   mtu-mss-audit.L3 EVIDENCE  netstat -i, ifconfig <utun>, the route tables, pf status,
 #                     the main ruleset's anchors, the anchor content and the
 #                     panic-report listing are written to
-#                     hack/acceptance/.b350-evidence/<UTC stamp>/
+#                     hack/acceptance/.mtu-mss-audit-evidence/<UTC stamp>/
 #                     (self-gitignored). A utun MTU other than 1380 is printed
 #                     as WARN.
 #
 # Usage:
-#   bash hack/acceptance/B350.sh                                  # CI tier
-#   sudo K3SM_LAB=1 GO="$(command -v go)" bash hack/acceptance/B350.sh     # + lab tier
+#   bash hack/acceptance/mtu-mss-audit.sh                                  # CI tier
+#   sudo K3SM_LAB=1 GO="$(command -v go)" bash hack/acceptance/mtu-mss-audit.sh     # + lab tier
 #   (K3SM_MESH_UTUN=utunN pins the mesh interface; default: the first utun at
 #   the mesh MTU.)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-SELF="$HERE/B350.sh"
+SELF="$HERE/mtu-mss-audit.sh"
 CONFIG="$ROOT/pkg/mesh/config.go"
 WGDEV="$ROOT/pkg/mesh/device_wireguard.go"
 ANCHOR="io.k3sm.mesh"
 MESH_MTU=1380
 GO="${GO:-go}"
 
-echo "==> B350 acceptance (mesh MTU/MSS audit; repo: $ROOT)"
+echo "==> mtu-mss-audit acceptance (mesh MTU/MSS audit; repo: $ROOT)"
 
 PASS=0
 FAIL=0
@@ -108,12 +108,12 @@ skipped() { echo "SKIP  $1"; SKIP=$((SKIP + 1)); }
 warn() { echo "WARN  $1"; }
 finish() {
 	echo
-	echo "==> B350: $PASS passed, $FAIL failed, $SKIP skipped"
+	echo "==> mtu-mss-audit: $PASS passed, $FAIL failed, $SKIP skipped"
 	[ "$FAIL" -eq 0 ]
 }
 
 for f in "$CONFIG" "$WGDEV"; do
-	[ -f "$f" ] || { ladder no "b350.0 required file $f does not exist"; finish; exit 1; }
+	[ -f "$f" ] || { ladder no "mtu-mss-audit.0 required file $f does not exist"; finish; exit 1; }
 done
 
 # nontest_grep <ERE>: matches in non-test Go sources under pkg/.
@@ -121,77 +121,77 @@ nontest_grep() {
 	grep -rnE --include='*.go' --exclude='*_test.go' -- "$1" "$ROOT/pkg" || true
 }
 
-# ==== b350.0 the gate parses ===============================================
+# ==== mtu-mss-audit.0 the gate parses ===============================================
 if bash -n "$SELF"; then
-	ladder ok "b350.0 the gate parses"
+	ladder ok "mtu-mss-audit.0 the gate parses"
 else
-	ladder no "b350.0 bash -n $SELF"
+	ladder no "mtu-mss-audit.0 bash -n $SELF"
 fi
 
-# ==== b350.1 the mesh loads no pf rule =====================================
+# ==== mtu-mss-audit.1 the mesh loads no pf rule =====================================
 pf_lines="$(nontest_grep '"pfctl"')"
 if [ -z "$pf_lines" ]; then
-	ladder no "b350.1 no non-test source names \"pfctl\"; the teardown flush is missing"
+	ladder no "mtu-mss-audit.1 no non-test source names \"pfctl\"; the teardown flush is missing"
 else
 	bad="$(printf '%s\n' "$pf_lines" | grep -vF '"pfctl", "-a", PFAnchor, "-F", "all"' || true)"
 	if [ -z "$bad" ]; then
-		ladder ok "b350.1 the only pfctl argv is the teardown flush (-a PFAnchor -F all)"
+		ladder ok "mtu-mss-audit.1 the only pfctl argv is the teardown flush (-a PFAnchor -F all)"
 	else
-		ladder no "b350.1 a pfctl argv other than the teardown flush exists: $bad"
+		ladder no "mtu-mss-audit.1 a pfctl argv other than the teardown flush exists: $bad"
 	fi
 fi
 loaders="$(nontest_grep '\b(LoadPFAnchor|PFMSSClampRule)\b')"
 if [ -z "$loaders" ]; then
-	ladder ok "b350.1 the removed loaders LoadPFAnchor and PFMSSClampRule are absent"
+	ladder ok "mtu-mss-audit.1 the removed loaders LoadPFAnchor and PFMSSClampRule are absent"
 else
-	ladder no "b350.1 a removed pf loader is back: $loaders"
+	ladder no "mtu-mss-audit.1 a removed pf loader is back: $loaders"
 fi
 
-# ==== b350.2 audit facts ===================================================
+# ==== mtu-mss-audit.2 audit facts ===================================================
 udp="$(nontest_grep 'scrub[^"]*proto udp')"
 if [ -z "$udp" ]; then
-	ladder ok "b350.2a no non-test source renders a UDP scrub"
+	ladder ok "mtu-mss-audit.2a no non-test source renders a UDP scrub"
 else
-	ladder no "b350.2a a UDP scrub now exists; the audit's UDP finding is stale: $udp"
+	ladder no "mtu-mss-audit.2a a UDP scrub now exists; the audit's UDP finding is stale: $udp"
 fi
 lo0="$(nontest_grep '(scrub|pass|block)[^"]* on lo0')"
 if [ -z "$lo0" ]; then
-	ladder ok "b350.2b no non-test source renders a pf rule on lo0"
+	ladder ok "mtu-mss-audit.2b no non-test source renders a pf rule on lo0"
 else
-	ladder no "b350.2b a pf rule on lo0 now exists; the audit's lo0 finding is stale: $lo0"
+	ladder no "mtu-mss-audit.2b a pf rule on lo0 now exists; the audit's lo0 finding is stale: $lo0"
 fi
 if grep -qE '^const TunnelMSS = MTU - tcpIPv4HeaderBytes$' "$CONFIG"; then
-	ladder ok "b350.2c config.go documents TunnelMSS = MTU - tcpIPv4HeaderBytes"
+	ladder ok "mtu-mss-audit.2c config.go documents TunnelMSS = MTU - tcpIPv4HeaderBytes"
 else
-	ladder no "b350.2c config.go no longer defines TunnelMSS = MTU - tcpIPv4HeaderBytes"
+	ladder no "mtu-mss-audit.2c config.go no longer defines TunnelMSS = MTU - tcpIPv4HeaderBytes"
 fi
 
-# ==== b350.3 the Go gates ==================================================
+# ==== mtu-mss-audit.3 the Go gates ==================================================
 if (cd "$ROOT" && CGO_ENABLED=0 "$GO" test ./pkg/mesh/ -count=1 \
-	-run '^(TestMeshLoadsNoPFAnchor|TestMeshSourceRunsNoPFLoad|TestMeshConstantsAndTunnelMSS)$') >"${TMPDIR:-/tmp}/b350-go.$$" 2>&1; then
-	ladder ok "b350.3 TestMeshLoadsNoPFAnchor, TestMeshSourceRunsNoPFLoad, TestMeshConstantsAndTunnelMSS pass"
+	-run '^(TestMeshLoadsNoPFAnchor|TestMeshSourceRunsNoPFLoad|TestMeshConstantsAndTunnelMSS)$') >"${TMPDIR:-/tmp}/mtu-mss-audit-go.$$" 2>&1; then
+	ladder ok "mtu-mss-audit.3 TestMeshLoadsNoPFAnchor, TestMeshSourceRunsNoPFLoad, TestMeshConstantsAndTunnelMSS pass"
 else
-	ladder no "b350.3 the Go gates failed: $(tail -n 20 "${TMPDIR:-/tmp}/b350-go.$$" | tr '\n' ' ')"
+	ladder no "mtu-mss-audit.3 the Go gates failed: $(tail -n 20 "${TMPDIR:-/tmp}/mtu-mss-audit-go.$$" | tr '\n' ' ')"
 fi
-rm -f "${TMPDIR:-/tmp}/b350-go.$$"
+rm -f "${TMPDIR:-/tmp}/mtu-mss-audit-go.$$"
 
 # ==== LAB TIER =============================================================
 if [ "${K3SM_LAB:-}" != 1 ] || [ "$(id -u)" -ne 0 ]; then
 	echo "----------------------------------------"
-	echo "B350 LAB tier NOT RUN (needs K3SM_LAB=1, root, and a joined node running the mesh)."
+	echo "mtu-mss-audit LAB tier NOT RUN (needs K3SM_LAB=1, root, and a joined node running the mesh)."
 	echo "  Run it with:  sudo K3SM_LAB=1 PATH=\"\$PATH\" bash $SELF"
-	skipped "b350.L1 pfctl answers: requires root on a joined node"
-	skipped "b350.L2 the live $ANCHOR anchor is empty: requires root on a joined node"
-	skipped "b350.L3 recurrence evidence collected: requires root on a joined node"
+	skipped "mtu-mss-audit.L1 pfctl answers: requires root on a joined node"
+	skipped "mtu-mss-audit.L2 the live $ANCHOR anchor is empty: requires root on a joined node"
+	skipped "mtu-mss-audit.L3 recurrence evidence collected: requires root on a joined node"
 	finish
 	exit $?
 fi
 
 echo "----------------------------------------"
-EVID="$HERE/.b350-evidence/$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="$HERE/.mtu-mss-audit-evidence/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$EVID"
-[ -f "$HERE/.b350-evidence/.gitignore" ] || printf '*\n' >"$HERE/.b350-evidence/.gitignore"
-git -C "$HERE/../.." check-ignore -q "hack/acceptance/.b350-evidence/probe" || {
+[ -f "$HERE/.mtu-mss-audit-evidence/.gitignore" ] || printf '*\n' >"$HERE/.mtu-mss-audit-evidence/.gitignore"
+git -C "$HERE/../.." check-ignore -q "hack/acceptance/.mtu-mss-audit-evidence/probe" || {
   echo "FAIL  the evidence dir is not git-ignored; refusing to write into a public tree" >&2
   exit 1
 }
@@ -205,7 +205,7 @@ echo "==> evidence: $EVID"
 pfctl -a "$ANCHOR" -s rules >"$EVID/anchor.rules" 2>"$EVID/anchor.stderr" || true
 live="$(grep -v '^[[:space:]]*$' "$EVID/anchor.rules" || true)"
 
-# ---- b350.L3 evidence first, so a failing L1/L2 still leaves a record -------
+# ---- mtu-mss-audit.L3 evidence first, so a failing L1/L2 still leaves a record -------
 netstat -i >"$EVID/netstat-i.txt" 2>&1 || true
 ifconfig -a >"$EVID/ifconfig-a.txt" 2>&1 || true
 netstat -rn -f inet >"$EVID/routes-inet.txt" 2>&1 || true
@@ -228,26 +228,26 @@ if [ -n "$utun" ]; then
 	ifconfig "$utun" >"$EVID/ifconfig-$utun.txt" 2>&1 || true
 	mtu="$(sed -nE 's/.* mtu ([0-9]+).*/\1/p' "$EVID/ifconfig-$utun.txt" | head -n1)"
 	echo "INFO  mesh utun $utun mtu ${mtu:-unknown}"
-	[ "${mtu:-}" = "$MESH_MTU" ] || warn "b350.L3 $utun mtu is ${mtu:-unknown}, not the mesh MTU $MESH_MTU"
+	[ "${mtu:-}" = "$MESH_MTU" ] || warn "mtu-mss-audit.L3 $utun mtu is ${mtu:-unknown}, not the mesh MTU $MESH_MTU"
 else
-	warn "b350.L3 no utun at the mesh MTU $MESH_MTU found; set K3SM_MESH_UTUN to pin one"
+	warn "mtu-mss-audit.L3 no utun at the mesh MTU $MESH_MTU found; set K3SM_MESH_UTUN to pin one"
 fi
-ladder ok "b350.L3 recurrence evidence written to $EVID"
+ladder ok "mtu-mss-audit.L3 recurrence evidence written to $EVID"
 
-# ---- b350.L1 pfctl answers --------------------------------------------------
+# ---- mtu-mss-audit.L1 pfctl answers --------------------------------------------------
 if grep -qE '^Status: (Enabled|Disabled)' "$EVID/pf-info.txt"; then
-	ladder ok "b350.L1 pfctl answers ($(grep -E '^Status:' "$EVID/pf-info.txt" | head -n1))"
+	ladder ok "mtu-mss-audit.L1 pfctl answers ($(grep -E '^Status:' "$EVID/pf-info.txt" | head -n1))"
 else
-	ladder no "b350.L1 pfctl -s info printed no Status line; an empty anchor read would prove nothing"
+	ladder no "mtu-mss-audit.L1 pfctl -s info printed no Status line; an empty anchor read would prove nothing"
 	finish
 	exit 1
 fi
 
-# ---- b350.L2 the legacy anchor is empty -------------------------------------
+# ---- mtu-mss-audit.L2 the legacy anchor is empty -------------------------------------
 if [ -z "$live" ]; then
-	ladder ok "b350.L2 $ANCHOR anchor is empty"
+	ladder ok "mtu-mss-audit.L2 $ANCHOR anchor is empty"
 else
-	echo "WARN  b350.L2 $ANCHOR anchor still holds rules (an older release's inert clamp the teardown or uninstall flush has not reached yet): $live"
+	echo "WARN  mtu-mss-audit.L2 $ANCHOR anchor still holds rules (an older release's inert clamp the teardown or uninstall flush has not reached yet): $live"
 fi
 
 finish
