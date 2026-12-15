@@ -1,6 +1,6 @@
-<!-- markframe:start -->
+<!-- readme-header:start -->
 <p align="center">
-  <img src="./brand/readme/hero.svg" width="100%" alt="k3sm darwin-net -- Pod networking on macOS. No network namespaces."/>
+  <img src="./brand/readme/hero.svg" width="100%" alt="k3sm darwin-net: Pod networking on macOS. No network namespaces."/>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 </p>
 
 ---
-<!-- markframe:end -->
+<!-- readme-header:end -->
 
 # darwin-net
 
