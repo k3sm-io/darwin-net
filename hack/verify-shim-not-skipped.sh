@@ -31,7 +31,7 @@ if ! xcrun --find clang >/dev/null 2>&1; then
 fi
 
 run_re="^($(IFS='|'; echo "${tests[*]}"))\$"
-log="$(mktemp)"
+log="$(mktemp "${TMPDIR:-/tmp}/shim-tests.XXXXXX")"
 trap 'rm -f "$log"' EXIT
 rc=0
 # darwin-net is pure Go; the shim tests build the C shim by running clang, not cgo.

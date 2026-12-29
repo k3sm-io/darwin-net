@@ -59,7 +59,7 @@ CGO=0   # darwin-net is pure Go (utun/pf/lo0 via golang.org/x/sys/unix)
 STATICCHECK_VERSION=2026.2.2   # keep equal to the install pin in docs/GO-STANDARDS.md §Commit gates
 GOVULNCHECK_VERSION=v1.9.0   # the govulncheck the gate requires; keep equal across the k3sm repos and the k3sm repository's hack/etcd-wrapper.sh
 
-ci_tmp="$(mktemp -d)"
+ci_tmp="$(mktemp -d "${TMPDIR:-/tmp}/ci.XXXXXX")"
 # Record this run in the gitignored .ci/last.json (read by the gate-summary tooling), best effort,
 # never changing the exit status. A stage is the text of the last `echo "==> ..."` printed;
 # on a red run that stage is the one that failed. ci_cleanup is the cleanup the EXIT

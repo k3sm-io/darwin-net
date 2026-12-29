@@ -111,7 +111,7 @@ lint() {
 }
 
 if [ "$selftest" = 1 ]; then
-	tmp="$(mktemp -d)"
+	tmp="$(mktemp -d "${TMPDIR:-/tmp}/test-sleeps.XXXXXX")"
 	trap 'rm -rf "$tmp"' EXIT
 	fails=0
 	# case <name> <want: red|green> <fixture body> <allowlist body>
