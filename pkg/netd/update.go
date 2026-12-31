@@ -36,13 +36,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"k3sm.io/apis/buildversion"
 	updatesv1alpha1 "k3sm.io/apis/updates/v1alpha1"
 	"k3sm.io/darwin-net/pkg/netd/wire"
 )
@@ -76,7 +76,6 @@ const DefaultInstalledK3sm = "/Library/k3sm/k3sm"
 const (
 	updateLogTailLines   = 40
 	updateLogTailBytes   = 8 << 10
-	maxVersionLen        = 128
 	maxClusterCABytes    = 1 << 20
 	versionProbeTimeout  = 30 * time.Second
 	versionProbeMaxBytes = 4 << 10
@@ -89,14 +88,12 @@ const (
 // and no more; the exec then goes ahead.
 const updateAckTimeout = 3 * time.Second
 
-// releaseTagGrammar is the release tag a signed payload may name.
-var releaseTagGrammar = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
-
 // updatePayload is the signed payload the update controller wrote on the Node.
 // Every decision ApplyUpdate takes from the request comes from here, after the
 // signature over its bytes verified.
 type updatePayload struct {
-	// Version is the release tag being installed.
+	// Version is the release tag being installed: a release or a cut release
+	// candidate (parsePayloadVersion).
 	Version string `json:"version"`
 	// URL is where the agent downloaded the archive from. The daemon fetches
 	// nothing and does not read it.
@@ -106,7 +103,9 @@ type updatePayload struct {
 	// Signature is the code-signing policy: if-signed (also when empty) or
 	// required.
 	Signature updatesv1alpha1.UpdateSignaturePolicy `json:"signature"`
-	// AllowDowngrade permits a tag below the installed build.
+	// AllowDowngrade permits a tag below the installed build, or over an
+	// installed build that has no order against a release. It says nothing
+	// about Version, which is a release or a candidate either way.
 	AllowDowngrade bool `json:"allowDowngrade,omitempty"`
 }
 
@@ -360,10 +359,7 @@ func (s *Server) handleApplyUpdate(ctx context.Context, st *connState, args *wir
 		}
 	}()
 
-	argv := []string{filepath.Join(dir, "k3sm"), "install", "--from-staging", dir}
-	if payload.AllowDowngrade {
-		argv = append(argv, "--allow-downgrade")
-	}
+	argv := installerArgv(dir, payload)
 	st.emitPhase(s, wire.UpdatePhaseInstalling)
 	if err := st.awaitUpdateAck(); err != nil {
 		log.Warn("netd: the client did not acknowledge Installing; running the installer anyway",
@@ -407,6 +403,18 @@ func (s *Server) handleApplyUpdate(ctx context.Context, st *connState, args *wir
 	resp.Phase = wire.UpdatePhaseDone
 	resp.Log = tail
 	return resp
+}
+
+// installerArgv is the staged installer's command line for a verified payload.
+// The payload's downgrade permission is the only thing that adds a flag: the
+// installer's override for a build that is not a release belongs to a local
+// command line, and this daemon never passes it.
+func installerArgv(dir string, payload updatePayload) []string {
+	argv := []string{filepath.Join(dir, "k3sm"), "install", "--from-staging", dir}
+	if payload.AllowDowngrade {
+		argv = append(argv, "--allow-downgrade")
+	}
+	return argv
 }
 
 // authorizeUpdatePeer re-checks, on this verb, that the connection's peer is the
@@ -520,8 +528,8 @@ func parseUpdatePayload(raw []byte) (updatePayload, error) {
 	if dec.More() {
 		return updatePayload{}, fmt.Errorf("%w: the payload holds more than one JSON value", errUpdateRefused)
 	}
-	if len(p.Version) > maxVersionLen || !releaseTagGrammar.MatchString(p.Version) {
-		return updatePayload{}, fmt.Errorf("%w: the payload version %q is not a release tag", errUpdateRefused, p.Version)
+	if _, err := parsePayloadVersion(p.Version); err != nil {
+		return updatePayload{}, err
 	}
 	if len(p.SHA256) != sha256.Size*2 || strings.ToLower(p.SHA256) != p.SHA256 {
 		return updatePayload{}, fmt.Errorf("%w: the payload sha256 is not a lowercase hex sha256", errUpdateRefused)
@@ -535,6 +543,36 @@ func parseUpdatePayload(raw []byte) (updatePayload, error) {
 		return updatePayload{}, fmt.Errorf("%w: unknown signature policy %q", errUpdateRefused, p.Signature)
 	}
 	return p, nil
+}
+
+// parsePayloadVersion reads the release tag a payload names and refuses every
+// other string. Only a release (v<X>.<Y>.<Z>) and a cut release candidate
+// (v<X>.<Y>.<Z>-rc.<N>, N from 1) are accepted; no field of the payload widens
+// that.
+func parsePayloadVersion(tag string) (buildversion.Version, error) {
+	v, err := buildversion.Parse(tag)
+	if err != nil {
+		return buildversion.Version{}, fmt.Errorf("%w: the payload version is not a release tag: %w", errUpdateRefused, err)
+	}
+	if !isReleaseOrCandidate(v) {
+		return buildversion.Version{}, fmt.Errorf("%w: the payload version %q is not a release tag: its class is %s", errUpdateRefused, tag, v.Class)
+	}
+	// The grammar takes a version without the "v"; a tag has it.
+	if !strings.HasPrefix(tag, "v") {
+		return buildversion.Version{}, fmt.Errorf("%w: the payload version %q is not a release tag: it does not start with v", errUpdateRefused, tag)
+	}
+	return v, nil
+}
+
+// isReleaseOrCandidate reports whether v is a release or a cut release
+// candidate, the only versions an update installs or orders.
+func isReleaseOrCandidate(v buildversion.Version) bool {
+	switch v.Class {
+	case buildversion.ClassRelease, buildversion.ClassCandidate:
+		return true
+	default:
+		return false
+	}
 }
 
 // loadClusterCA reads the cluster CA certificates (PEM) at path into a pool.
@@ -651,23 +689,36 @@ func copyVerifiedArchive(archive *os.File, root, want string) (*os.File, error) 
 }
 
 // checkNotDowngrade refuses a version below the installed k3sm's, and refuses
-// when the two cannot be ordered (an installed dev build, say): without
-// allowDowngrade the daemon installs only what it can prove is not older. It
-// returns the installed version it compared against. installedPath is the
-// already resolved installed k3sm, the same file the signature check read.
+// when the two cannot be ordered: without allowDowngrade the daemon installs
+// only what it can prove is not older. An installed build that is neither a
+// release nor a cut candidate (a development, roll, full or test build, or a
+// version that does not parse) has no order against a release. It returns the
+// installed version it compared against. installedPath is the already resolved
+// installed k3sm, the same file the signature check read.
 func (s *Server) checkNotDowngrade(ctx context.Context, installedPath, version string) (string, error) {
+	target, err := parsePayloadVersion(version)
+	if err != nil {
+		return "", err
+	}
 	installed, err := s.installedVersion(ctx, installedPath)
 	if err != nil {
 		return "", fmt.Errorf("%w: read the installed version: %w", errUpdateRefused, err)
 	}
-	cmp, ok := compareReleases(version, installed)
-	switch {
-	case !ok:
-		return "", fmt.Errorf("%w: %s cannot be ordered against the installed %q; the payload must allow a downgrade", errUpdateRefused, version, installed)
-	case cmp < 0:
-		return "", fmt.Errorf("%w: %s is below the installed %s and the payload does not allow a downgrade", errUpdateRefused, version, installed)
+	// A version that does not parse is of an unknown class, and the class is
+	// what decides, so the reason is not needed here.
+	current, _ := buildversion.Parse(installed)
+	relation := buildversion.NotComparable
+	if isReleaseOrCandidate(current) {
+		relation = buildversion.Relate(target, current)
 	}
-	return installed, nil
+	switch relation {
+	case buildversion.Same, buildversion.Newer:
+		return installed, nil
+	case buildversion.Older:
+		return "", fmt.Errorf("%w: %s is below the installed %s and the payload does not allow a downgrade", errUpdateRefused, version, installed)
+	default:
+		return "", fmt.Errorf("%w: %s cannot be ordered against the installed %q; the payload must allow a downgrade", errUpdateRefused, version, installed)
+	}
 }
 
 // resolveInstalledK3sm follows every symlink in path and returns the real file
@@ -747,7 +798,8 @@ func probeInstalledVersion(ctx context.Context, path string) (string, error) {
 	return parseVersionOutput(out.String())
 }
 
-// parseVersionOutput reads the tag from `k3sm version` output.
+// parseVersionOutput reads the tag from the first line of `k3sm version`
+// output. Nothing after that line takes part in a decision.
 func parseVersionOutput(out string) (string, error) {
 	first, _, _ := strings.Cut(out, "\n")
 	name, tag, ok := strings.Cut(strings.TrimSpace(first), " ")
@@ -755,112 +807,6 @@ func parseVersionOutput(out string) (string, error) {
 		return "", fmt.Errorf("unexpected version output %q", first)
 	}
 	return tag, nil
-}
-
-// releaseSemver matches MAJOR.MINOR.PATCH, an optional prerelease and optional
-// build metadata (ignored for ordering), with an optional leading "v".
-var releaseSemver = regexp.MustCompile(`^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$`)
-
-// pseudoPrerelease is the tail of a Go pseudo-version prerelease: a build of
-// an untagged commit, which is not a release.
-var pseudoPrerelease = regexp.MustCompile(`(^|\.)\d{14}-[0-9a-f]{12}$`)
-
-// releaseVersion is a parsed release version.
-type releaseVersion struct {
-	core [3]uint64
-	pre  []string
-}
-
-// parseRelease parses a tagged release version, or false for anything else (a
-// dev build, a pseudo-version, garbage).
-func parseRelease(s string) (releaseVersion, bool) {
-	m := releaseSemver.FindStringSubmatch(s)
-	if m == nil {
-		return releaseVersion{}, false
-	}
-	var v releaseVersion
-	for i := range 3 {
-		n, err := strconv.ParseUint(m[i+1], 10, 64)
-		if err != nil {
-			return releaseVersion{}, false
-		}
-		v.core[i] = n
-	}
-	if m[4] != "" {
-		if pseudoPrerelease.MatchString(m[4]) {
-			return releaseVersion{}, false
-		}
-		v.pre = strings.Split(m[4], ".")
-	}
-	return v, true
-}
-
-// compareReleases orders two release versions by semver precedence: -1, 0 or
-// 1 as a sorts before, with or after b; ok is false when either is not a
-// tagged release. Ported from k3sm's pkg/version CompareReleases (Apache-2.0,
-// The k3sm Authors).
-func compareReleases(a, b string) (int, bool) {
-	va, okA := parseRelease(a)
-	vb, okB := parseRelease(b)
-	if !okA || !okB {
-		return 0, false
-	}
-	for i := range 3 {
-		if va.core[i] != vb.core[i] {
-			if va.core[i] < vb.core[i] {
-				return -1, true
-			}
-			return 1, true
-		}
-	}
-	return comparePrerelease(va.pre, vb.pre), true
-}
-
-// comparePrerelease orders two prerelease lists (semver §11): none sorts after
-// any, numeric identifiers compare numerically and before alphanumeric ones,
-// and a shorter prefix sorts first.
-func comparePrerelease(a, b []string) int {
-	switch {
-	case len(a) == 0 && len(b) == 0:
-		return 0
-	case len(a) == 0:
-		return 1
-	case len(b) == 0:
-		return -1
-	}
-	for i := 0; i < len(a) && i < len(b); i++ {
-		if c := comparePreIdent(a[i], b[i]); c != 0 {
-			return c
-		}
-	}
-	switch {
-	case len(a) < len(b):
-		return -1
-	case len(a) > len(b):
-		return 1
-	}
-	return 0
-}
-
-// comparePreIdent orders two prerelease identifiers.
-func comparePreIdent(a, b string) int {
-	na, errA := strconv.ParseUint(a, 10, 64)
-	nb, errB := strconv.ParseUint(b, 10, 64)
-	switch {
-	case errA == nil && errB == nil:
-		switch {
-		case na < nb:
-			return -1
-		case na > nb:
-			return 1
-		}
-		return 0
-	case errA == nil:
-		return -1
-	case errB == nil:
-		return 1
-	}
-	return strings.Compare(a, b)
 }
 
 // ensureStagingRoot creates the staging root when it is absent (0700) and

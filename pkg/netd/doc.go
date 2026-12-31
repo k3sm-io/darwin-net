@@ -106,7 +106,9 @@ limitations under the License.
 //     client certificate under the same CA is refused), and names the update
 //     signer; the ECDSA signature
 //     verifies over sha256 of the payload bytes; the payload decodes strictly
-//     and its version is a release tag (v<major>.<minor>.<patch>[-<pre>]).
+//     and its version is a release tag: v<X>.<Y>.<Z>, or v<X>.<Y>.<Z>-rc.<N>
+//     with N from 1. Every other build version is refused, whatever the
+//     payload allows.
 //  3. The archive is opened with O_NOFOLLOW and must be a regular file the
 //     service uid owns, at most wire.MaxUpdateArchiveBytes (512 MiB). Under the
 //     installer's staging lock the daemon copies it into an unlinked root-only
@@ -143,12 +145,14 @@ limitations under the License.
 //     payload's signature: required refuses a tree without a team; a mixed
 //     tree is refused. Then, unless the payload allows a downgrade, a version below
 //     the installed binary's (`/Library/k3sm/k3sm version`), or one that cannot
-//     be ordered against it, is refused.
+//     be ordered against it, is refused. Only a release or a cut candidate has
+//     an order, so an installed build of any other kind needs that permission.
 //  6. Installing. A root-owned log is created beside the set and the staged
 //     k3sm, and nothing else from the set, is executed:
 //     `<staging>/k3sm install --from-staging <staging>`, plus --allow-downgrade
-//     when the payload allows it. The staged installer keeps its own checks as
-//     defense in depth; the daemon's are the ones that count. It runs in its
+//     when the payload allows it and never any other flag. The staged
+//     installer keeps its own checks as defense in depth; the daemon's are the
+//     ones that count. It runs in its
 //     own session with its output in the log, holds an inherited copy of the
 //     staging lock, and is killed after wire.UpdateInstallTimeout (20 min).
 //  7. Done on exit 0, Failed with the log's last lines otherwise.
