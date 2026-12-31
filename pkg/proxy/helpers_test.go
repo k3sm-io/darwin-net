@@ -113,6 +113,19 @@ func (m *noopAliasManager) removes(ip netip.Addr) int {
 	return m.removed[ip]
 }
 
+// setLoopbackEndpoints installs eps as SetEndpoints does, but from the static
+// source: a test whose backend is a real loopback listener needs it, because
+// endpoints from any other source are refused at a loopback address.
+func setLoopbackEndpoints(tbl *RoutingTable, key PortKey, eps []netv1.Endpoint) int {
+	return tbl.installEndpoints(key, serviceRef{}, eps, trafficCluster, affinityConfig{}, endpointsStatic)
+}
+
+// reconcileLoopback is Proxy.Reconcile for backends on real loopback listeners
+// (see setLoopbackEndpoints).
+func reconcileLoopback(p *Proxy, clusterIP string, port *netv1.ServicePort, eps []netv1.Endpoint) error {
+	return p.reconcileServicePort(serviceRef{}, clusterIP, port, trafficCluster, affinityConfig{}, eps, endpointsStatic)
+}
+
 // waitBackends blocks until the routing table records exactly want backends for
 // key, or fails the test after a short deadline. It is the readiness signal for
 // the per-VIP worker having applied a reconcile event.

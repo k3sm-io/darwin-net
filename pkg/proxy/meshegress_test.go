@@ -265,7 +265,7 @@ func TestUDPRelayAppliesEgressScope(t *testing.T) {
 			vip := netip.MustParseAddrPort("10.43.0.60:53")
 			key := PortKey{ClusterIP: vip.Addr().String(), Port: int32(vip.Port()), Protocol: netv1.ProtocolUDP}
 			tbl := NewRoutingTable(cidr)
-			if n := tbl.SetEndpoints(key, []netv1.Endpoint{{IP: tc.dst.String(), Port: 9000, Ready: true}}); n != 1 {
+			if n := setLoopbackEndpoints(tbl, key, []netv1.Endpoint{{IP: tc.dst.String(), Port: 9000, Ready: true}}); n != 1 {
 				t.Fatalf("installed %d backends, want 1", n)
 			}
 			if be, err := tbl.Pick(key); err != nil {

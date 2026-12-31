@@ -83,31 +83,31 @@ func TestNoBackendDropWarnsOncePerKey(t *testing.T) {
 	}{
 		{
 			name:    "empty set warns once over two drops",
-			install: func() { tbl.installEndpoints(key, svc, nil, trafficCluster, affinityConfig{}) },
+			install: func() { tbl.installEndpoints(key, svc, nil, trafficCluster, affinityConfig{}, endpointsFromSlices) },
 			drops:   2,
 			want:    want{1, "Cluster", "0", "0", ErrNoBackends.Error()},
 		},
 		{
 			name:    "identical empty set does not re-arm",
-			install: func() { tbl.installEndpoints(key, svc, nil, trafficCluster, affinityConfig{}) },
+			install: func() { tbl.installEndpoints(key, svc, nil, trafficCluster, affinityConfig{}, endpointsFromSlices) },
 			drops:   2,
 			want:    want{1, "Cluster", "0", "0", ErrNoBackends.Error()},
 		},
 		{
 			name:    "a different set re-arms: Local with only remote backends",
-			install: func() { tbl.installEndpoints(key, svc, remote, trafficLocal, affinityConfig{}) },
+			install: func() { tbl.installEndpoints(key, svc, remote, trafficLocal, affinityConfig{}, endpointsFromSlices) },
 			drops:   3,
 			want:    want{2, "Local", "1", "0", ErrNoLocalBackends.Error()},
 		},
 		{
 			name:    "identical non-empty set does not re-arm",
-			install: func() { tbl.installEndpoints(key, svc, remote, trafficLocal, affinityConfig{}) },
+			install: func() { tbl.installEndpoints(key, svc, remote, trafficLocal, affinityConfig{}, endpointsFromSlices) },
 			drops:   2,
 			want:    want{2, "Local", "1", "0", ErrNoLocalBackends.Error()},
 		},
 		{
 			name:    "a grown set re-arms",
-			install: func() { tbl.installEndpoints(key, svc, twoRemote, trafficLocal, affinityConfig{}) },
+			install: func() { tbl.installEndpoints(key, svc, twoRemote, trafficLocal, affinityConfig{}, endpointsFromSlices) },
 			drops:   2,
 			want:    want{3, "Local", "2", "0", ErrNoLocalBackends.Error()},
 		},

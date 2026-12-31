@@ -161,7 +161,7 @@ func TestProxyVIPOnRealAlias(t *testing.T) {
 	port := int32(38080)
 	sp := &netv1.ServicePort{Port: port, TargetPort: 0, Protocol: netv1.ProtocolTCP}
 	eps := []netv1.Endpoint{{IP: bip, Port: bport, Ready: true}}
-	if err := p.Reconcile(vip, sp, eps); err != nil {
+	if err := reconcileLoopback(p, vip, sp, eps); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 

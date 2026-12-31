@@ -75,8 +75,8 @@ func TestProxyConcurrentScopedDialsShareNoDialerState(t *testing.T) {
 	// packets follow a transport override to the real loopback listener; the remote
 	// backend is published at a real loopback address that the classifier sees as
 	// outside the node /24 but inside the aggregate (LocalityRemote).
-	table.SetEndpoints(localKey, []netv1.Endpoint{{IP: published.String(), Port: localPort, Ready: true}})
-	table.SetEndpoints(remoteKey, []netv1.Endpoint{{IP: remoteIP, Port: remotePort, Ready: true}})
+	setLoopbackEndpoints(table, localKey, []netv1.Endpoint{{IP: published.String(), Port: localPort, Ready: true}})
+	setLoopbackEndpoints(table, remoteKey, []netv1.Endpoint{{IP: remoteIP, Port: remotePort, Ready: true}})
 	table.SetTransportOverrides(liveOnly(map[netip.Addr]netip.Addr{published: netip.MustParseAddr("127.0.0.1")}))
 
 	p := New(table,

@@ -28,7 +28,9 @@ limitations under the License.
 //     explicit-index picker (PickAt) for table-assertable distribution, and a
 //     ClientIP-session-affinity picker (PickSticky, affinity.go) layered over the
 //     same activePool policy. Only Ready endpoints are admitted (SetEndpoints
-//     filters at the single admission point). It carries no sockets and no
+//     filters at the single admission point), and an endpoint at a loopback,
+//     unspecified or link-local address is refused there with a Warn, except the
+//     fixed apiserver backend pinned by WithStaticBackends. It carries no sockets and no
 //     client-go types, so its behavior is fully unit-tested.
 //   - aliasManager (alias.go) abstracts lo0 alias create/teardown. The production
 //     lo0AliasManager shells out to `ifconfig lo0 alias <ip>/32`; it is root-gated,

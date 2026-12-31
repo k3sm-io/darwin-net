@@ -41,8 +41,8 @@ func TestVIPStates(t *testing.T) {
 		{IP: "100.64.1.5", Port: 8080, Ready: true},
 		{IP: "100.64.0.7", Port: 8080, Ready: true},
 		{IP: "100.64.0.8", Port: 8080, Ready: false},
-	}, trafficLocal, affinityConfig{})
-	tbl.installEndpoints(b, serviceRef{"kube-system", "dns"}, nil, trafficCluster, affinityConfig{})
+	}, trafficLocal, affinityConfig{}, endpointsFromSlices)
+	tbl.installEndpoints(b, serviceRef{"kube-system", "dns"}, nil, trafficCluster, affinityConfig{}, endpointsFromSlices)
 
 	got := tbl.VIPStates()
 	want := []VIPState{
@@ -61,11 +61,11 @@ func TestVIPStates(t *testing.T) {
 	tbl.installEndpoints(a, serviceRef{"default", "web"}, []netv1.Endpoint{
 		{IP: "100.64.0.7", Port: 8080, Ready: true},
 		{IP: "100.64.1.5", Port: 8080, Ready: true},
-	}, trafficLocal, affinityConfig{})
+	}, trafficLocal, affinityConfig{}, endpointsFromSlices)
 	if g := tbl.VIPStates()[1].Generation; g != 1 {
 		t.Errorf("re-installing the same Ready set moved the generation to %d, want 1", g)
 	}
-	tbl.installEndpoints(a, serviceRef{"default", "web"}, nil, trafficLocal, affinityConfig{})
+	tbl.installEndpoints(a, serviceRef{"default", "web"}, nil, trafficLocal, affinityConfig{}, endpointsFromSlices)
 	if g := tbl.VIPStates()[1].Generation; g != 2 {
 		t.Errorf("draining the set left the generation at %d, want 2", g)
 	}
@@ -223,8 +223,8 @@ func TestAPIBackendSets(t *testing.T) {
 	// The table's own rendering of the same endpoints agrees, the non-canonical
 	// IPv6 literal included.
 	tbl := NewRoutingTable(netip.Prefix{})
-	tbl.installEndpoints(web, serviceRef{"default", "web"}, endpointsForPort(sls[:2], "http"), trafficCluster, affinityConfig{})
-	tbl.installEndpoints(api, serviceRef{"default", "kubernetes"}, static["default/kubernetes"], trafficCluster, affinityConfig{})
+	tbl.installEndpoints(web, serviceRef{"default", "web"}, endpointsForPort(sls[:2], "http"), trafficCluster, affinityConfig{}, endpointsFromSlices)
+	tbl.installEndpoints(api, serviceRef{"default", "kubernetes"}, static["default/kubernetes"], trafficCluster, affinityConfig{}, endpointsStatic)
 	if d := DiffBackendSets(got, BackendSets(tbl.VIPStates())); len(d) != 0 {
 		t.Errorf("the table and APIBackendSets disagree: %+v", d)
 	}

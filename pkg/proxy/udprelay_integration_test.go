@@ -131,7 +131,7 @@ func TestUDPDatagramRelayRoundTripReal(t *testing.T) {
 
 	sp := &netv1.ServicePort{Port: port, TargetPort: bePort, Protocol: netv1.ProtocolUDP}
 	eps := []netv1.Endpoint{{IP: beIP, Port: bePort, Ready: true}}
-	if err := p.Reconcile(vip, sp, eps); err != nil {
+	if err := reconcileLoopback(p, vip, sp, eps); err != nil {
 		t.Fatalf("reconcile udp: %v", err)
 	}
 
@@ -215,7 +215,7 @@ func TestUDPRelayIdleFlowGCReal(t *testing.T) {
 		vipAddr := pc.LocalAddr().(*net.UDPAddr)
 		key := PortKey{ClusterIP: "127.0.0.1", Port: int32(vipAddr.Port), Protocol: netv1.ProtocolUDP}
 		tbl := NewRoutingTable(netip.Prefix{})
-		tbl.SetEndpoints(key, []netv1.Endpoint{{IP: beIP, Port: bePort, Ready: true}})
+		setLoopbackEndpoints(tbl, key, []netv1.Endpoint{{IP: beIP, Port: bePort, Ready: true}})
 		r := newUDPRelay(pc, key, tbl, egressScope{}, idle, maxUDPFlowsPerSource, newUDPBudget(MaxUDPFlows, MaxUDPFlows), slog.Default())
 		r.start()
 		t.Cleanup(func() { _ = r.Close() })

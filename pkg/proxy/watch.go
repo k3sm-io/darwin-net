@@ -485,8 +485,8 @@ func (w *Watcher) applyService(svc *corev1.Service, slices []*discoveryv1.Endpoi
 	ref := serviceRef{Namespace: svc.Namespace, Name: svc.Name}
 	for i := range vip.Ports {
 		p := vip.Ports[i]
-		eps := w.backendsForPort(key, slices, p.Name)
-		if err := w.proxy.reconcileServicePort(ref, vip.ClusterIP, &p, policy, affinity, eps); err != nil {
+		eps, src := w.backendsForPort(key, slices, p.Name)
+		if err := w.proxy.reconcileServicePort(ref, vip.ClusterIP, &p, policy, affinity, eps, src); err != nil {
 			w.log.Error("reconcile service port", "service", key, "port", p.Port, "err", err)
 		}
 	}
@@ -496,12 +496,13 @@ func (w *Watcher) applyService(svc *corev1.Service, slices []*discoveryv1.Endpoi
 // override when one is pinned (WithStaticBackends — the override replaces the
 // slice-derived set entirely, so a stray slice for an overridden Service can
 // never shadow or split the pinned backend), else the Ready endpoints matched
-// from the cached EndpointSlices by port name.
-func (w *Watcher) backendsForPort(key string, slices []*discoveryv1.EndpointSlice, portName string) []netv1.Endpoint {
+// from the cached EndpointSlices by port name. It also returns which of the two
+// the set came from: only the override may carry a loopback address.
+func (w *Watcher) backendsForPort(key string, slices []*discoveryv1.EndpointSlice, portName string) ([]netv1.Endpoint, endpointSource) {
 	if eps, ok := w.static[key]; ok {
-		return eps
+		return eps, endpointsStatic
 	}
-	return endpointsForPort(slices, portName)
+	return endpointsForPort(slices, portName), endpointsFromSlices
 }
 
 // reconcileStripes is the width of the per-Service reconcile lock table. It is a
