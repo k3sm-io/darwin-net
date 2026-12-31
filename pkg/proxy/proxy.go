@@ -522,6 +522,7 @@ type portEvent struct {
 	policy    trafficPolicy
 	affinity  affinityConfig
 	endpoints []netv1.Endpoint
+	source    endpointSource
 }
 
 // openRetryInitial and openRetryMax bound the exponential backoff runWorker uses to
@@ -633,12 +634,13 @@ func (p *Proxy) Reconcile(clusterIP string, port *netv1.ServicePort, endpoints [
 // It records no owning Service name; the Watcher reconciles through
 // reconcileServicePort, which does.
 func (p *Proxy) ReconcilePolicy(clusterIP string, port *netv1.ServicePort, policy trafficPolicy, affinity affinityConfig, endpoints []netv1.Endpoint) error {
-	return p.reconcileServicePort(serviceRef{}, clusterIP, port, policy, affinity, endpoints)
+	return p.reconcileServicePort(serviceRef{}, clusterIP, port, policy, affinity, endpoints, endpointsFromSlices)
 }
 
 // reconcileServicePort is ReconcilePolicy carrying the owning Service's name to
-// the routing table, where the dropped-connection Warn and VIPStates report it.
-func (p *Proxy) reconcileServicePort(svc serviceRef, clusterIP string, port *netv1.ServicePort, policy trafficPolicy, affinity affinityConfig, endpoints []netv1.Endpoint) error {
+// the routing table, where the dropped-connection Warn and VIPStates report it,
+// and the endpoints' source, which admitEndpoint decides on.
+func (p *Proxy) reconcileServicePort(svc serviceRef, clusterIP string, port *netv1.ServicePort, policy trafficPolicy, affinity affinityConfig, endpoints []netv1.Endpoint, src endpointSource) error {
 	if port == nil {
 		return errors.New("proxy: reconcile requires a port (use ReconcileDelete to remove)")
 	}
@@ -660,7 +662,7 @@ func (p *Proxy) reconcileServicePort(svc serviceRef, clusterIP string, port *net
 		return errors.New("proxy: shutting down")
 	}
 	select {
-	case w.ch <- portEvent{port: port, svc: svc, policy: policy, affinity: affinity, endpoints: endpoints}:
+	case w.ch <- portEvent{port: port, svc: svc, policy: policy, affinity: affinity, endpoints: endpoints, source: src}:
 		return nil
 	case <-w.stop:
 		return errors.New("proxy: worker stopped")
@@ -841,7 +843,7 @@ func (p *Proxy) runWorker(w *portWorker) {
 				p.removeWorker(w)
 				return
 			}
-			p.table.installEndpoints(w.key, ev.svc, ev.endpoints, ev.policy, ev.affinity)
+			p.table.installEndpoints(w.key, ev.svc, ev.endpoints, ev.policy, ev.affinity, ev.source)
 			if ln == nil {
 				open(ev.port)
 			}

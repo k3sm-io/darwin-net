@@ -76,7 +76,14 @@ func TestBackendsForPortStaticOverride(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			eps := w.backendsForPort(tt.key, tt.slices, "https")
+			eps, src := w.backendsForPort(tt.key, tt.slices, "https")
+			wantSrc := endpointsFromSlices
+			if tt.key == "default/kubernetes" {
+				wantSrc = endpointsStatic
+			}
+			if src != wantSrc {
+				t.Errorf("backendsForPort(%s) source = %d, want %d", tt.key, src, wantSrc)
+			}
 			if len(eps) != tt.wantN {
 				t.Fatalf("backendsForPort(%s) returned %d endpoints, want %d", tt.key, len(eps), tt.wantN)
 			}

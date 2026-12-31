@@ -55,7 +55,7 @@ func TestGenerationIgnoresOrderAndDuplicates(t *testing.T) {
 		{"still drained", nil, trafficLocal, 4},
 	}
 	for _, s := range steps {
-		tbl.installEndpoints(key, svc, s.eps, s.policy, affinityConfig{})
+		tbl.installEndpoints(key, svc, s.eps, s.policy, affinityConfig{}, endpointsFromSlices)
 		if g := tbl.VIPStates()[0].Generation; g != s.wantGen {
 			t.Errorf("%s: generation = %d, want %d", s.name, g, s.wantGen)
 		}
@@ -100,9 +100,9 @@ func TestDropWarnFloor(t *testing.T) {
 			// Alternate an empty set and a remote-only Local set: every install is a
 			// new generation and every drop is a first drop of its generation.
 			if i%2 == 0 {
-				tbl.installEndpoints(key, serviceRef{"default", "web"}, nil, trafficLocal, affinityConfig{})
+				tbl.installEndpoints(key, serviceRef{"default", "web"}, nil, trafficLocal, affinityConfig{}, endpointsFromSlices)
 			} else {
-				tbl.installEndpoints(key, serviceRef{"default", "web"}, []netv1.Endpoint{remote}, trafficLocal, affinityConfig{})
+				tbl.installEndpoints(key, serviceRef{"default", "web"}, []netv1.Endpoint{remote}, trafficLocal, affinityConfig{}, endpointsFromSlices)
 			}
 			tbl.warnDrop(key, false, ErrNoBackends, t0.Add(time.Duration(i)*400*time.Millisecond))
 		}

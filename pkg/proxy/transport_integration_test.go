@@ -120,7 +120,7 @@ func TestTransportOverrideDialTarget(t *testing.T) {
 		be := newTCPBanner(t, "127.0.0.1:0")
 		p, table := newPolicyProxy(nil)
 		key := PortKey{ClusterIP: "10.43.2.2", Port: 80, Protocol: netv1.ProtocolTCP}
-		table.SetEndpoints(key, []netv1.Endpoint{be.endpoint()})
+		setLoopbackEndpoints(table, key, []netv1.Endpoint{be.endpoint()})
 
 		// No override map has ever been installed: the earlier shape exactly.
 		if !handleVIP(t, p, key, src) {

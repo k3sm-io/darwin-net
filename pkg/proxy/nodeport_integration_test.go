@@ -76,7 +76,7 @@ func TestNodePortBindsWildcardReal(t *testing.T) {
 			{IP: ip1, Port: p1, Ready: true},
 			{IP: ip2, Port: p2, Ready: true},
 		}
-		if err := p.Reconcile(vip, sp, eps); err != nil {
+		if err := reconcileLoopback(p, vip, sp, eps); err != nil {
 			t.Fatalf("reconcile: %v", err)
 		}
 
