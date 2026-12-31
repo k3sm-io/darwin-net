@@ -410,9 +410,9 @@ type keyMeta struct {
 	// floors the Warn rate at one per dropWarnFloor however fast the generation
 	// churns, and is carried over when the keyMeta is replaced.
 	lastDropWarn atomic.Int64
-	// refused holds the endpoint addresses the latest install refused as
-	// host-scoped (see admitEndpoint), sorted and unique, so the refusal is logged
-	// when that set changes and not on every reconcile. Guarded by RoutingTable.mu.
+	// refused holds the endpoint addresses the latest install refused (see
+	// neverBackend), sorted and unique, so the refusal is logged when that set
+	// changes and not on every reconcile. Guarded by RoutingTable.mu.
 	refused []string
 }
 
@@ -499,7 +499,8 @@ func (t *RoutingTable) SetEndpoints(key PortKey, eps []netv1.Endpoint) int {
 //
 // Endpoints that fail netv1.Endpoint.Validate (empty IP, out-of-range port) or
 // whose IP does not parse are skipped; they are not dialable. An endpoint at a
-// loopback, unspecified or link-local address is refused (see admitEndpoint).
+// loopback, unspecified, link-local, multicast or broadcast address is refused
+// (see admitEndpoint).
 //
 // aff carries the port's ClientIP session-affinity config (installed onto the new
 // portState alongside policy). The ClientIP bindings themselves live table-level and
@@ -536,9 +537,10 @@ func (r serviceRef) String() string {
 // its drop warning is armed), and the generation is bumped whenever the installed
 // Ready set, node-local subset or policy differs from the current one.
 //
-// src says where eps came from, which decides whether a host-scoped address is
+// src says where eps came from, which decides whether a loopback address is
 // admitted (see admitEndpoint). Refused addresses are logged at Warn when the
-// key's refused set changes, so a re-install of the same endpoints is silent.
+// key's refused set changes, so a re-install of the same endpoints is silent; the
+// line names at most maxRefusedLogged of them and carries the full count.
 func (t *RoutingTable) installEndpoints(key PortKey, svc serviceRef, eps []netv1.Endpoint, policy trafficPolicy, aff affinityConfig, src endpointSource) int {
 	ready := make([]backend, 0, len(eps))
 	var refused []string
@@ -598,10 +600,11 @@ func (t *RoutingTable) installEndpoints(key PortKey, svc serviceRef, eps []netv1
 	// Registered before the unlock, so it runs after it: no logging under mu.
 	defer func() {
 		if refusedChanged && len(refused) > 0 {
-			t.logger().Warn("service endpoints refused: a loopback, unspecified or link-local address is not a routable backend",
+			t.logger().Warn("service endpoints refused: a loopback, unspecified, link-local, multicast or broadcast address is not a routable backend",
 				"vip", key.String(),
 				"service", svc.String(),
-				"addresses", refused)
+				"addresses", refused[:min(len(refused), maxRefusedLogged)],
+				"refused", len(refused))
 		}
 	}()
 
@@ -650,6 +653,9 @@ func (t *RoutingTable) Delete(key PortKey) {
 	delete(t.meta, key)
 }
 
+// maxRefusedLogged bounds the addresses one refusal Warn lists.
+const maxRefusedLogged = 8
+
 // endpointSource says where a backend set came from. It is carried beside the
 // endpoints from the point that resolved them to admitEndpoint, and is never
 // derived from an address, a port or a Service name.
@@ -657,7 +663,7 @@ type endpointSource uint8
 
 const (
 	// endpointsFromSlices is the zero value: endpoints read from the API, or
-	// handed in by a direct caller. Host-scoped addresses are refused.
+	// handed in by a direct caller. A neverBackend address is refused.
 	endpointsFromSlices endpointSource = iota
 	// endpointsStatic marks the backends pinned at construction by
 	// WithStaticBackends (the apiserver, which listens on loopback on a single
@@ -667,16 +673,16 @@ const (
 
 // admitEndpoint is the table's single admission rule: an endpoint is routable iff
 // it is Ready, passes netv1.Endpoint.Validate, its IP parses, and, unless src is
-// endpointsStatic, that IP is not host-scoped. The proxy dials from the node
-// itself, so a loopback backend would hand every client of the Service a listener
-// that is bound to loopback to keep it private. The apiserver's endpoint
-// validation refuses the same addresses; this check does not rely on it.
+// endpointsStatic, that IP can name a backend (neverBackend). The proxy dials from
+// the node itself, so a loopback backend would hand every client of the Service a
+// listener that is bound to loopback to keep it private. The apiserver's endpoint
+// validation refuses loopback too; this check does not rely on it.
 //
 // The returned address is what the table stores and VIPStates renders
 // (AddrPort.String), and APIBackendSets applies the same rule, so the two views
-// compare equal. When the endpoint is refused only for being host-scoped, the
-// address is returned with false so the caller can report it; every other
-// rejection returns the zero AddrPort.
+// compare equal. When the endpoint is refused only for its address, that address is
+// returned with false so the caller can report it; every other rejection returns
+// the zero AddrPort.
 func admitEndpoint(ep netv1.Endpoint, src endpointSource) (netip.AddrPort, bool) {
 	if !ep.Ready {
 		return netip.AddrPort{}, false
@@ -689,16 +695,22 @@ func admitEndpoint(ep netv1.Endpoint, src endpointSource) (netip.AddrPort, bool)
 		return netip.AddrPort{}, false
 	}
 	ap := netip.AddrPortFrom(addr, uint16(ep.Port))
-	return ap, src == endpointsStatic || !hostScoped(addr)
+	return ap, src == endpointsStatic || !neverBackend(addr)
 }
 
-// hostScoped reports whether addr is loopback, unspecified or link-local: an
-// address that means something different on every host and so never names a pod.
-// An IPv4-mapped IPv6 address is judged as the IPv4 address it dials.
-func hostScoped(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	return addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
+// neverBackend reports whether addr can never name a Service backend: loopback,
+// unspecified and link-local addresses mean something different on every host, and
+// a multicast or limited broadcast address is not one host at all. An IPv4-mapped
+// IPv6 address is judged as the IPv4 address it dials, and a zone is ignored
+// (IsUnspecified would otherwise not match "::%lo0").
+func neverBackend(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	return addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() ||
+		addr.IsMulticast() || addr == limitedBroadcast
 }
+
+// limitedBroadcast is the IPv4 limited broadcast address, 255.255.255.255.
+var limitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 
 // advanceMeta returns key's keyMeta for an install of (ready, locals, policy) by
 // svc, creating or replacing it and bumping its generation as needed. The caller

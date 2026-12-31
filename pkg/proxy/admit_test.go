@@ -35,7 +35,7 @@ import (
 func refusedWarns(h *captureHandler) []slog.Record {
 	var out []slog.Record
 	for _, r := range h.warns() {
-		if r.Message == "service endpoints refused: a loopback, unspecified or link-local address is not a routable backend" {
+		if r.Message == "service endpoints refused: a loopback, unspecified, link-local, multicast or broadcast address is not a routable backend" {
 			out = append(out, r)
 		}
 	}
@@ -45,8 +45,8 @@ func refusedWarns(h *captureHandler) []slog.Record {
 // TestAdmitEndpointRefusesLoopbackSliceAddress pins the proxy's own guard on
 // backend addresses, along the production path from an EndpointSlice through the
 // Watcher and the per-VIP worker into the routing table: a slice naming a
-// loopback, unspecified or link-local address contributes no backend, a pod
-// address does, and the static apiserver backend is admitted on loopback because
+// loopback, unspecified, link-local, multicast or broadcast address contributes no
+// backend, a pod address does, and the static apiserver backend is admitted on loopback because
 // of its source. The slices here are typed IPv4 whatever they carry, since the
 // translate layer drops IPv6 slices before admission and would hide the guard.
 func TestAdmitEndpointRefusesLoopbackSliceAddress(t *testing.T) {
@@ -73,6 +73,13 @@ func TestAdmitEndpointRefusesLoopbackSliceAddress(t *testing.T) {
 		{name: "IPv6 link-local", svc: "web", addrs: []string{"fe80::1"}, refused: "[[fe80::1]:8080]"},
 		{name: "IPv4 link-local multicast", svc: "web", addrs: []string{"224.0.0.1"}, refused: "[224.0.0.1:8080]"},
 		{name: "IPv6 link-local multicast", svc: "web", addrs: []string{"ff02::1"}, refused: "[[ff02::1]:8080]"},
+		{name: "IPv4 multicast", svc: "web", addrs: []string{"239.1.2.3"}, refused: "[239.1.2.3:8080]"},
+		{name: "IPv6 site-local multicast", svc: "web", addrs: []string{"ff05::2"}, refused: "[[ff05::2]:8080]"},
+		{name: "IPv4 limited broadcast", svc: "web", addrs: []string{"255.255.255.255"}, refused: "[255.255.255.255:8080]"},
+		{name: "IPv4-mapped limited broadcast", svc: "web", addrs: []string{"::ffff:255.255.255.255"}, refused: "[[::ffff:255.255.255.255]:8080]"},
+		{name: "zoned IPv6 loopback", svc: "web", addrs: []string{"::1%lo0"}, refused: "[[::1%lo0]:8080]"},
+		{name: "zoned IPv6 unspecified", svc: "web", addrs: []string{"::%lo0"}, refused: "[[::%lo0]:8080]"},
+		{name: "zoned IPv6 link-local", svc: "web", addrs: []string{"fe80::1%en0"}, refused: "[[fe80::1%en0]:8080]"},
 		{name: "ordinary pod address", svc: "web", addrs: []string{"100.64.0.5"}, want: []string{"100.64.0.5:8080"}},
 		{
 			name: "one good and one refused keeps the good one", svc: "web",
@@ -197,6 +204,40 @@ func TestRefusedEndpointWarnsOncePerChange(t *testing.T) {
 		tbl.installEndpoints(key, serviceRef{"default", "web"}, s.eps, trafficCluster, affinityConfig{}, endpointsFromSlices)
 		if n := len(refusedWarns(h)); n != s.warns {
 			t.Errorf("%s: %d refusal Warns so far, want %d", s.name, n, s.warns)
+		}
+	}
+}
+
+// TestRefusedEndpointWarnIsBounded pins the size of one refusal Warn: it lists the
+// first maxRefusedLogged addresses and carries the full count, while a change past
+// the listed ones still counts as a change.
+func TestRefusedEndpointWarnIsBounded(t *testing.T) {
+	t.Parallel()
+	h := &captureHandler{}
+	tbl := NewRoutingTable(netip.Prefix{})
+	tbl.log = slog.New(h)
+	key := PortKey{ClusterIP: "10.43.0.73", Port: 80, Protocol: netv1.ProtocolTCP}
+	var eps []netv1.Endpoint
+	for i := range 10 {
+		// Ports of one width, so the string order of the set is the numeric one.
+		eps = append(eps, netv1.Endpoint{IP: "127.0.0.1", Port: int32(8000 + i), Ready: true})
+	}
+	const first8 = "[127.0.0.1:8000 127.0.0.1:8001 127.0.0.1:8002 127.0.0.1:8003 " +
+		"127.0.0.1:8004 127.0.0.1:8005 127.0.0.1:8006 127.0.0.1:8007]"
+	for i, want := range []struct {
+		n     int
+		count string
+	}{{9, "9"}, {10, "10"}} {
+		tbl.installEndpoints(key, serviceRef{"default", "web"}, eps[:want.n], trafficCluster, affinityConfig{}, endpointsFromSlices)
+		warns := refusedWarns(h)
+		if len(warns) != i+1 {
+			t.Fatalf("%d refused: %d Warns so far, want %d", want.n, len(warns), i+1)
+		}
+		if got, _ := attr(warns[i], "addresses"); got != first8 {
+			t.Errorf("%d refused: Warn addresses = %q, want %q", want.n, got, first8)
+		}
+		if got, _ := attr(warns[i], "refused"); got != want.count {
+			t.Errorf("%d refused: Warn refused = %q, want %q", want.n, got, want.count)
 		}
 	}
 }

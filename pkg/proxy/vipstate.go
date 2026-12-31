@@ -118,10 +118,10 @@ func BackendSets(states []VIPState) map[PortKey]BackendSet {
 // is served per serviceToVIP (ClusterIP set, not headless or ExternalName, TCP or
 // UDP ports), each port's endpoints come from the IPv4 slices labeled for the
 // Service and matched by port name, and an endpoint is admitted by the routing
-// table's own rule (Ready, valid, parseable IP, not a loopback, unspecified or
-// link-local address; not-Ready and terminating ones are left out). Addresses
-// render as netip.AddrPort.String, exactly as VIPStates renders them, so the two
-// views compare equal through DiffBackendSets.
+// table's own rule (Ready, valid, parseable IP, not a loopback, unspecified,
+// link-local, multicast or broadcast address; not-Ready and terminating ones are
+// left out). Addresses render as netip.AddrPort.String, exactly as VIPStates
+// renders them, so the two views compare equal through DiffBackendSets.
 //
 // static is the Watcher's fixed-backend override, keyed "namespace/name" (see
 // WithStaticBackends); a Service named there takes those endpoints instead of
