@@ -59,11 +59,13 @@ type PeerKind uint8
 const (
 	// PeerUnknown is the zero value: an end nobody classified. It is always denied.
 	PeerUnknown PeerKind = iota
-	// PeerPod is a pod, given in Peer.Pod.
+	// PeerPod is a pod, given in Peer.Pod with its namespace and name set.
 	PeerPod
-	// PeerOutside is an address outside the cluster, given in Peer.Addr.
+	// PeerOutside is an address outside the cluster, given in Peer.Addr. An
+	// unspecified, loopback, link-local, multicast or broadcast address is denied.
 	PeerOutside
-	// PeerNode is an address of a cluster node, given in Peer.Addr.
+	// PeerNode is an address of a cluster node, given in Peer.Addr. The addresses
+	// denied for PeerOutside are denied here too.
 	PeerNode
 	// PeerDNS is the cluster DNS service, with its Service address in Peer.Addr and
 	// its Service labels in Peer.Labels. It is a destination only.
@@ -160,11 +162,11 @@ func (q Query) wellFormed() bool {
 
 	switch q.Source.Kind {
 	case PeerPod:
-		if q.Source.Pod == nil {
+		if !identified(q.Source.Pod) {
 			return false
 		}
 	case PeerOutside, PeerNode:
-		if !q.Source.Addr.IsValid() {
+		if !unicast(q.Source.Addr) {
 			return false
 		}
 	default:
@@ -173,8 +175,10 @@ func (q Query) wellFormed() bool {
 
 	switch q.Destination.Kind {
 	case PeerPod:
-		return q.Destination.Pod != nil
-	case PeerOutside, PeerNode, PeerAPIServer:
+		return identified(q.Destination.Pod)
+	case PeerOutside, PeerNode:
+		return unicast(q.Destination.Addr)
+	case PeerAPIServer:
 		return q.Destination.Addr.IsValid()
 	case PeerDNS:
 		return q.Destination.Addr.IsValid() && q.Port == dnsPort && q.Protocol != corev1.ProtocolSCTP
@@ -183,9 +187,25 @@ func (q Query) wellFormed() bool {
 	}
 }
 
+// identified reports whether p names a pod. A half-filled object, such as a failed
+// lookup leaves behind, would match no policy and so look unrestricted.
+func identified(p *corev1.Pod) bool {
+	return p != nil && p.Namespace != "" && p.Name != ""
+}
+
+// unicast reports whether addr can be another host's address. Unspecified,
+// loopback, link-local, multicast and limited broadcast addresses cannot, and the
+// first two reach the node's own listeners when the node dials them.
+func unicast(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return addr.IsValid() && !addr.IsUnspecified() && !addr.IsLoopback() &&
+		!addr.IsLinkLocalUnicast() && !addr.IsMulticast() &&
+		addr != netip.AddrFrom4([4]byte{255, 255, 255, 255})
+}
+
 // samePod reports whether a and b are one pod instance.
 func samePod(a, b *corev1.Pod) bool {
-	return a.Name != "" && a.Name == b.Name && a.Namespace == b.Namespace && a.UID == b.UID
+	return a.UID != "" && a.UID == b.UID && a.Name == b.Name && a.Namespace == b.Namespace
 }
 
 // covers reports whether a policy restricts the pods it selects in dir, and

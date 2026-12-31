@@ -178,6 +178,14 @@ func TestVerdictTable(t *testing.T) {
 	orphan := testPod("gone", "client")
 	replaced := testPod("web", "server")
 	replaced.UID = "an-earlier-instance"
+	otherName := testPod("web", "other")
+	otherName.UID = server.UID
+	otherNamespace := testPod("db", "server")
+	otherNamespace.UID = server.UID
+	noUID := testPod("web", "no-uid")
+	noUID.UID = ""
+	noNamespace := testPod("", "client")
+	noName := testPod("web", "")
 
 	const (
 		outsideIP = "203.0.113.10"
@@ -631,10 +639,11 @@ func TestVerdictTable(t *testing.T) {
 		},
 		{
 			name:  "0.0.0.0/0 with except admits outside addresses and no pod or Service",
-			state: cluster(egressPolicy(to(ipBlock("0.0.0.0/0", "169.254.169.254/32")))),
+			state: cluster(egressPolicy(to(ipBlock("0.0.0.0/0", "169.254.169.254/32", "198.51.100.0/24")))),
 			checks: []check{
 				{"outside", Egress, out(outside, tcp, 443), true},
-				{"excepted", Egress, out(addrPeer(PeerOutside, "169.254.169.254"), tcp, 80), false},
+				{"excepted", Egress, out(addrPeer(PeerOutside, "198.51.100.1"), tcp, 80), false},
+				{"excepted metadata address", Egress, out(addrPeer(PeerOutside, "169.254.169.254"), tcp, 80), false},
 				{"pod", Egress, out(podPeer(server), tcp, 8080), false},
 				{"unclaimed Service-range address", Egress, out(addrPeer(PeerOutside, "10.43.9.9"), tcp, 80), false},
 			},
@@ -869,6 +878,140 @@ func TestVerdictTable(t *testing.T) {
 				{"port zero", Ingress, inPort(tcp, 0), false},
 				{"no protocol", Ingress, inPort("", 8080), false},
 				{"unknown protocol", Ingress, inPort("ICMP", 8080), false},
+			},
+		},
+		{
+			name:  "a pod without a namespace or name is denied without any policy",
+			state: cluster(),
+			checks: []check{
+				{"ingress from a pod without a namespace", Ingress, in(podPeer(noNamespace)), false},
+				{"ingress from a pod without a name", Ingress, in(podPeer(noName)), false},
+				{"ingress to a pod without a namespace", Ingress, conn(podPeer(client), podPeer(noNamespace), tcp, 80), false},
+				{"ingress to a pod without a name", Ingress, conn(podPeer(client), podPeer(noName), tcp, 80), false},
+				{"egress from a pod without a namespace", Egress, conn(podPeer(noNamespace), outside, tcp, 443), false},
+				{"egress from a pod without a name", Egress, conn(podPeer(noName), outside, tcp, 443), false},
+				{"egress to a pod without a namespace", Egress, out(podPeer(noNamespace), tcp, 80), false},
+				{"egress to a pod without a name", Egress, out(podPeer(noName), tcp, 80), false},
+				{"egress from an empty pod", Egress, conn(podPeer(&corev1.Pod{}), outside, tcp, 443), false},
+			},
+		},
+		{
+			name:  "0.0.0.0/0 and ::/0 admit no special-purpose outside destination",
+			state: cluster(egressPolicy(to(ipBlock("0.0.0.0/0"), ipBlock("::/0")))),
+			checks: []check{
+				{"ordinary address", Egress, out(outside, tcp, 443), true},
+				{"ordinary IPv6 address", Egress, out(addrPeer(PeerOutside, "2001:db8::1"), tcp, 443), true},
+				{"unspecified", Egress, out(addrPeer(PeerOutside, "0.0.0.0"), tcp, 443), false},
+				{"loopback", Egress, out(addrPeer(PeerOutside, "127.0.0.1"), tcp, 443), false},
+				{"mapped loopback", Egress, out(addrPeer(PeerOutside, "::ffff:127.0.0.1"), tcp, 443), false},
+				{"link-local", Egress, out(addrPeer(PeerOutside, "169.254.169.254"), tcp, 443), false},
+				{"multicast", Egress, out(addrPeer(PeerOutside, "224.0.0.251"), tcp, 443), false},
+				{"broadcast", Egress, out(addrPeer(PeerOutside, "255.255.255.255"), tcp, 443), false},
+				{"IPv6 unspecified", Egress, out(addrPeer(PeerOutside, "::"), tcp, 443), false},
+				{"IPv6 loopback", Egress, out(addrPeer(PeerOutside, "::1"), tcp, 443), false},
+				{"IPv6 link-local", Egress, out(addrPeer(PeerOutside, "fe80::1"), tcp, 443), false},
+				{"IPv6 multicast", Egress, out(addrPeer(PeerOutside, "ff02::1"), tcp, 443), false},
+			},
+		},
+		{
+			name:  "0.0.0.0/0 and ::/0 admit no special-purpose node destination",
+			state: cluster(egressPolicy(to(ipBlock("0.0.0.0/0"), ipBlock("::/0")))),
+			checks: []check{
+				{"ordinary address", Egress, out(node, tcp, 443), true},
+				{"unspecified", Egress, out(addrPeer(PeerNode, "0.0.0.0"), tcp, 443), false},
+				{"loopback", Egress, out(addrPeer(PeerNode, "127.0.0.1"), tcp, 443), false},
+				{"mapped loopback", Egress, out(addrPeer(PeerNode, "::ffff:127.0.0.1"), tcp, 443), false},
+				{"link-local", Egress, out(addrPeer(PeerNode, "169.254.169.254"), tcp, 443), false},
+				{"multicast", Egress, out(addrPeer(PeerNode, "224.0.0.251"), tcp, 443), false},
+				{"broadcast", Egress, out(addrPeer(PeerNode, "255.255.255.255"), tcp, 443), false},
+				{"IPv6 unspecified", Egress, out(addrPeer(PeerNode, "::"), tcp, 443), false},
+				{"IPv6 loopback", Egress, out(addrPeer(PeerNode, "::1"), tcp, 443), false},
+				{"IPv6 link-local", Egress, out(addrPeer(PeerNode, "fe80::1"), tcp, 443), false},
+				{"IPv6 multicast", Egress, out(addrPeer(PeerNode, "ff02::1"), tcp, 443), false},
+			},
+		},
+		{
+			name:  "0.0.0.0/0 and ::/0 admit no special-purpose source",
+			state: cluster(ingressPolicy(from(ipBlock("0.0.0.0/0"), ipBlock("::/0")))),
+			checks: []check{
+				{"ordinary address", Ingress, in(outside), true},
+				{"unspecified", Ingress, in(addrPeer(PeerOutside, "0.0.0.0")), false},
+				{"loopback", Ingress, in(addrPeer(PeerOutside, "127.0.0.1")), false},
+				{"mapped loopback", Ingress, in(addrPeer(PeerOutside, "::ffff:127.0.0.1")), false},
+				{"link-local", Ingress, in(addrPeer(PeerOutside, "169.254.169.254")), false},
+				{"multicast", Ingress, in(addrPeer(PeerOutside, "224.0.0.251")), false},
+				{"broadcast", Ingress, in(addrPeer(PeerOutside, "255.255.255.255")), false},
+				{"IPv6 unspecified", Ingress, in(addrPeer(PeerOutside, "::")), false},
+				{"IPv6 loopback", Ingress, in(addrPeer(PeerOutside, "::1")), false},
+				{"IPv6 link-local", Ingress, in(addrPeer(PeerOutside, "fe80::1")), false},
+				{"IPv6 multicast", Ingress, in(addrPeer(PeerOutside, "ff02::1")), false},
+			},
+		},
+		{
+			name:  "a special-purpose address is denied without any policy",
+			state: cluster(),
+			checks: []check{
+				{"unspecified", Egress, out(addrPeer(PeerOutside, "0.0.0.0"), tcp, 443), false},
+				{"loopback", Egress, out(addrPeer(PeerOutside, "127.0.0.1"), tcp, 443), false},
+				{"mapped loopback", Egress, out(addrPeer(PeerOutside, "::ffff:127.0.0.1"), tcp, 443), false},
+				{"link-local", Egress, out(addrPeer(PeerOutside, "169.254.169.254"), tcp, 443), false},
+				{"multicast", Egress, out(addrPeer(PeerOutside, "224.0.0.251"), tcp, 443), false},
+				{"broadcast", Egress, out(addrPeer(PeerOutside, "255.255.255.255"), tcp, 443), false},
+				{"IPv6 unspecified", Egress, out(addrPeer(PeerOutside, "::"), tcp, 443), false},
+				{"IPv6 loopback", Egress, out(addrPeer(PeerOutside, "::1"), tcp, 443), false},
+				{"IPv6 link-local", Egress, out(addrPeer(PeerOutside, "fe80::1"), tcp, 443), false},
+				{"IPv6 multicast", Egress, out(addrPeer(PeerOutside, "ff02::1"), tcp, 443), false},
+				{"node source, loopback", Ingress, in(addrPeer(PeerNode, "127.0.0.1")), false},
+			},
+		},
+		{
+			name:  "pods that differ in one identity field are not the same pod",
+			state: cluster(ingressPolicy()),
+			checks: []check{
+				{"identical", Ingress, in(podPeer(server)), true},
+				{"other name", Ingress, in(podPeer(otherName)), false},
+				{"other namespace", Ingress, in(podPeer(otherNamespace)), false},
+				{"other UID", Ingress, in(podPeer(replaced)), false},
+				{"no UID on either side", Ingress, conn(podPeer(noUID), podPeer(noUID), tcp, 80), false},
+			},
+		},
+		{
+			name: "the DNS peer is denied when its namespace does not match",
+			state: cluster(egressPolicy(to(networkingv1.NetworkPolicyPeer{
+				PodSelector:       labelsAre("k8s-app", "kube-dns"),
+				NamespaceSelector: labelsAre("team", "db"),
+			}))),
+			checks: []check{
+				{"UDP", Egress, out(dns, udp, 53), false},
+			},
+		},
+		{
+			name:  "the DNS peer is denied when the kube-system object is missing",
+			state: State{Policies: []*networkingv1.NetworkPolicy{allowDNS}, Namespaces: []*corev1.Namespace{testNamespace("web")}},
+			checks: []check{
+				{"UDP", Egress, out(dns, udp, 53), false},
+			},
+		},
+		{
+			name: "a field that decoding dropped widens access as documented",
+			state: cluster(decoded(t, `{
+				"metadata": {"name": "misspelled-except", "namespace": "web"},
+				"spec": {
+					"podSelector": {},
+					"policyTypes": ["Egress"],
+					"egress": [{"to": [{"ipBlock": {"cidr": "203.0.113.0/24", "excepts": ["203.0.113.10/32"]}}]}]
+				}
+			}`), decoded(t, `{
+				"metadata": {"name": "misspelled-matchlabels", "namespace": "web"},
+				"spec": {
+					"podSelector": {},
+					"policyTypes": ["Ingress"],
+					"ingress": [{"from": [{"podSelector": {"matchLabel": {"app": "nobody"}}}]}]
+				}
+			}`)),
+			checks: []check{
+				{"misspelled except admits the excluded address", Egress, out(outside, tcp, 443), true},
+				{"misspelled matchLabels selects every pod", Ingress, in(podPeer(client)), true},
 			},
 		},
 	}
