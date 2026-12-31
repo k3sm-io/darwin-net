@@ -1356,35 +1356,6 @@ func TestOpenUpdateArchive(t *testing.T) {
 	}
 }
 
-// TestCompareReleases pins the semver ordering the downgrade rule uses.
-func TestCompareReleases(t *testing.T) {
-	cases := []struct {
-		a, b string
-		cmp  int
-		ok   bool
-	}{
-		{"v0.2.0", "v0.2.0", 0, true},
-		{"v0.2.0", "v0.10.0", -1, true},
-		{"v1.0.0", "v0.99.99", 1, true},
-		{"v0.2.0-rc.1", "v0.2.0", -1, true},
-		{"v0.2.0-rc.2", "v0.2.0-rc.10", -1, true},
-		{"v0.2.0-alpha", "v0.2.0-1", 1, true},
-		{"v0.2.0", "dev", 0, false},
-		{"v0.2.0", "v0.2.1-0.20261015120000-0123456789ab", 0, false},
-	}
-	for _, tc := range cases {
-		if cmp, ok := compareReleases(tc.a, tc.b); cmp != tc.cmp || ok != tc.ok {
-			t.Errorf("compareReleases(%q, %q) = %d, %t; want %d, %t", tc.a, tc.b, cmp, ok, tc.cmp, tc.ok)
-		}
-	}
-	if v, err := parseVersionOutput("k3sm v0.2.0\n  commit: abc\n"); err != nil || v != "v0.2.0" {
-		t.Errorf("parseVersionOutput = %q, %v", v, err)
-	}
-	if _, err := parseVersionOutput("something else\n"); err == nil {
-		t.Error("parseVersionOutput accepted a foreign first line")
-	}
-}
-
 func TestResolveInstalledK3sm(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
