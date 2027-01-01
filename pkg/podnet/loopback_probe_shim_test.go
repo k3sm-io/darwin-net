@@ -44,6 +44,9 @@ import (
 // test needs no alias and no root; the "loopback" the pod dials is then ::1.
 const probePodIP = "127.0.0.1"
 
+// probeLoopback is the address the pod dials and this process listens on.
+const probeLoopback = "::1"
+
 // probeCaseTimeout only bounds a hung harness; no case waits for it.
 const probeCaseTimeout = 2 * time.Minute
 
@@ -116,7 +119,7 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 			var port int
 			if tc.onGuardPort {
 				port = guard
-				l, err := openProbeListener(t, tc.network, "::1", port, false)
+				l, err := openProbeListener(t, tc.network, probeLoopback, port, false)
 				if err != nil {
 					t.Fatalf("listen on the guard port on ::1: %v", err)
 				}
@@ -331,7 +334,7 @@ func listenProbeLoopback(t *testing.T, network string) int {
 	t.Helper()
 	const attempts = 50
 	for range attempts {
-		l, err := openProbeListener(t, network, "::1", 0, false)
+		l, err := openProbeListener(t, network, probeLoopback, 0, false)
 		if err != nil {
 			t.Fatalf("listen on ::1: %v", err)
 		}
