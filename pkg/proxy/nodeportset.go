@@ -51,12 +51,64 @@ type nodePortSet struct {
 
 // nodePortGroup is the open listeners of one NodePort: one per bind address
 // (the wildcard ":port", or one "a.b.c.d:port" per configured address), each
-// served by serve.
+// served by run. An address of the set that is missing from lns is one whose
+// listener broke and which reopen has not bound again yet.
 type nodePortGroup struct {
-	set   *nodePortSet
-	port  int32
-	serve func(net.Listener)
+	set  *nodePortSet
+	port int32
+	// serve accepts on one listener until it is closed, and reports whether it
+	// ended because the socket broke; it has then closed the listener.
+	serve func(net.Listener) bool
 	lns   map[string]net.Listener
+	// broken delivers the address of each listener that broke to the port's
+	// worker; done is closed by close, which releases a sender nobody reads.
+	broken chan string
+	done   chan struct{}
+}
+
+// run serves the listener at addr. If its socket breaks, run drops it from the
+// group and reports the address on broken; the group's other listeners go on. A
+// listener the group no longer has (a swap removed it) is not reported.
+func (g *nodePortGroup) run(addr string, l net.Listener) {
+	if !g.serve(l) {
+		return
+	}
+	g.set.mu.Lock()
+	dropped := g.lns[addr] == l
+	if dropped {
+		delete(g.lns, addr)
+	}
+	g.set.mu.Unlock()
+	if !dropped {
+		return
+	}
+	select {
+	case g.broken <- addr:
+	case <-g.done:
+	}
+}
+
+// reopen binds every address of the current set the group has no listener on. Each
+// one is tried on its own, so an address that cannot be bound keeps neither the
+// open ones nor the other missing ones from serving; the error joins the failures.
+func (g *nodePortGroup) reopen() error {
+	s := g.set
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for _, addr := range bindAddrs(s.addrs, g.port) {
+		if _, ok := g.lns[addr]; ok {
+			continue
+		}
+		lns, err := s.bindAll([]string{addr})
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		g.lns[addr] = lns[addr]
+		go g.run(addr, lns[addr])
+	}
+	return errors.Join(errs...)
 }
 
 // newNodePortSet builds the set with the configured addresses (empty is the
@@ -127,23 +179,23 @@ func closeListeners(lns map[string]net.Listener) {
 
 // open binds every listener of one NodePort on the current set, all or
 // nothing, starts serve on each and registers the group for later swaps.
-func (s *nodePortSet) open(nodePort int32, serve func(net.Listener)) (*nodePortGroup, error) {
+func (s *nodePortSet) open(nodePort int32, serve func(net.Listener) bool) (*nodePortGroup, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	lns, err := s.bindAll(bindAddrs(s.addrs, nodePort))
 	if err != nil {
 		return nil, err
 	}
-	g := &nodePortGroup{set: s, port: nodePort, serve: serve, lns: lns}
-	for _, l := range lns {
-		go serve(l)
+	g := &nodePortGroup{set: s, port: nodePort, serve: serve, lns: lns, broken: make(chan string), done: make(chan struct{})}
+	for addr, l := range lns {
+		go g.run(addr, l)
 	}
 	s.groups[g] = struct{}{}
 	return g, nil
 }
 
-// close closes every listener of the group and unregisters it. A nil group is
-// a no-op.
+// close closes every listener of the group and unregisters it. It is called at most
+// once per group; a nil group is a no-op.
 func (g *nodePortGroup) close() {
 	if g == nil {
 		return
@@ -152,6 +204,7 @@ func (g *nodePortGroup) close() {
 	defer g.set.mu.Unlock()
 	closeListeners(g.lns)
 	g.lns = nil
+	close(g.done)
 	delete(g.set.groups, g)
 }
 
@@ -183,6 +236,9 @@ type NodePortSwap struct {
 // are closed, the old set stays in force and the error names the address. On
 // success the old listeners are still open until Commit.
 //
+// An address of the old set whose listener broke is not bound here and cannot fail
+// the swap: the port's worker is already retrying it.
+//
 // Wildcard and specific listeners of one port coexist on Darwin (both carry
 // SO_REUSEADDR), so a swap between the two never leaves a port unbound.
 // Closing a listener never closes the connections it accepted. Invalid
@@ -199,8 +255,9 @@ func (p *Proxy) PrepareNodePortAddresses(addrs ...netip.Addr) (*NodePortSwap, er
 	sw := &NodePortSwap{set: s, addrs: want, added: make(map[*nodePortGroup]map[string]net.Listener)}
 	for g := range s.groups {
 		var missing []string
+		old := bindAddrs(s.addrs, g.port)
 		for _, addr := range bindAddrs(want, g.port) {
-			if _, ok := g.lns[addr]; !ok {
+			if _, ok := g.lns[addr]; !ok && !slices.Contains(old, addr) {
 				missing = append(missing, addr)
 			}
 		}
@@ -212,8 +269,8 @@ func (p *Proxy) PrepareNodePortAddresses(addrs ...netip.Addr) (*NodePortSwap, er
 			s.mu.Unlock()
 			return nil, err
 		}
-		for _, l := range lns {
-			go g.serve(l)
+		for addr, l := range lns {
+			go g.run(addr, l)
 		}
 		sw.added[g] = lns
 	}

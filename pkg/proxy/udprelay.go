@@ -17,6 +17,7 @@ limitations under the License.
 package proxy
 
 import (
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -280,14 +281,14 @@ type udpFlow struct {
 // flows across N VIPs cannot consume the whole global budget and starve every other
 // pod on every VIP). perSource and the budget's counters are an exact function of
 // flows membership: incremented only at the authoritative insert and decremented only
-// at a flow delete (see upstreamFor, sweepExpired, Close) — no admission early-return
-// ever touches them, so the counts never drift and the caps can never silently stop
-// firing.
+// at a flow delete (see upstreamFor, sweepExpired, endFlow, Close): no admission
+// early-return ever touches them, so the counts never drift and the caps can never
+// silently stop firing.
 //
 // Locking discipline: mu guards flows, perSource, and closed. Each flow's
 // lastActivity is an atomic stamped outside mu (see udpFlow). The dispatcher is the
-// sole inserter; the sweeper and Close are the only removers; readers never take
-// mu at all. Pick and all socket I/O run
+// sole inserter; the sweeper, Close and a reader whose upstream broke (endFlow) are
+// the only removers; readers take mu nowhere else. Pick and all socket I/O run
 // outside mu (Pick has its own lock; a blocking Read/Write must never hold mu). The
 // budget is a strict leaf, mutex-guarded (not lock-free): reserve/release take
 // budget.mu and nothing else, are reached under mu (relay.mu → budget.mu, never
@@ -319,6 +320,15 @@ type udpRelay struct {
 	// created. Nil allows everything (Allow is nil-receiver-safe). Set before
 	// start (goroutine-start happens-before) and read-only thereafter.
 	policy *PolicyTable
+
+	// now is the clock of the read loops' log throttle: time.Now, or the owning
+	// Proxy's. Set before start and read-only thereafter.
+	now func() time.Time
+
+	// onBroken, when set, is called once if the VIP socket breaks: the dispatcher
+	// has closed it and is about to return, and the relay must be closed and
+	// replaced. It must not block. Set before start and read-only thereafter.
+	onBroken func()
 
 	// dial opens a connected per-flow upstream socket. It defaults to net.DialUDP
 	// (wired once in newUDPRelay) and is an intra-package test seam only — a test
@@ -367,6 +377,7 @@ func newUDPRelay(conn udpVIPConn, key PortKey, table *RoutingTable, egress egres
 		budget:       budget,
 		log:          log,
 		dial:         dialUDPUpstream,
+		now:          time.Now,
 		flows:        make(map[netip.AddrPort]*udpFlow),
 		perSource:    make(map[netip.Addr]int),
 		done:         make(chan struct{}),
@@ -394,16 +405,32 @@ func (r *udpRelay) start() {
 // dispatch is the single reader of the VIP socket: for each datagram it resolves
 // the client's flow (creating it on first sight) and forwards the payload to the
 // connected upstream socket. It returns when conn is closed (Close), draining the
-// goroutine.
+// goroutine. A temporary read error is retried with a back-off that Close ends; any
+// other one means the socket broke, so dispatch logs it, closes conn and calls
+// onBroken.
 func (r *udpRelay) dispatch() {
 	defer r.wg.Done()
 	buf := make([]byte, maxUDPDatagram)
 	var lastWarn time.Time
+	retry := acceptRetry{log: r.log, level: slog.LevelWarn, now: r.now}
 	for {
 		n, client, err := r.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			return // VIP socket closed → shutting down
+			err = retry.check(err, r.conn.LocalAddr(), r.done)
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return // VIP socket closed → shutting down
+			}
+			r.log.Error("udp relay read failed; closing the VIP socket to reopen it", "vip", r.key.String(), "addr", r.conn.LocalAddr().String(), "err", err)
+			_ = r.conn.Close()
+			if r.onBroken != nil {
+				r.onBroken()
+			}
+			return
 		}
+		retry.succeeded()
 		client = flowKey(client)
 		up := r.upstreamFor(client, &lastWarn)
 		if up == nil {
@@ -594,20 +621,49 @@ func flowKey(client netip.AddrPort) netip.AddrPort {
 // readUpstream relays one flow's backend responses to the client until the
 // upstream socket is closed (sweeper idle-GC or Close) or the VIP socket is closed
 // (Close). It writes each response with the VIP as the source (conn.WriteTo) so the
-// client's connected socket accepts it.
+// client's connected socket accepts it. A reply that cannot be written is dropped
+// and the flow goes on. A temporary read error is retried; any other one (a backend
+// that refuses the port, say) ends the flow, so the client's next datagram opens a
+// new one. Both are Debug: they concern one flow, and a client can cause them.
 func (r *udpRelay) readUpstream(fl *udpFlow) {
 	defer r.wg.Done()
 	buf := make([]byte, maxUDPDatagram)
+	retry := acceptRetry{log: r.log, level: slog.LevelDebug, now: r.now}
 	for {
 		n, err := fl.upstream.Read(buf)
 		if err != nil {
+			err = retry.check(err, fl.upstream.LocalAddr(), r.done)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, net.ErrClosed) {
+				r.log.Debug("udp relay flow ended: read upstream", "vip", r.key.String(), "err", err)
+				r.endFlow(fl)
+			}
 			return // upstream closed → flow ended
 		}
+		retry.succeeded()
 		if _, err := r.conn.WriteToUDPAddrPort(buf[:n], fl.client); err != nil {
-			return // VIP socket closed → shutting down
+			if errors.Is(err, net.ErrClosed) {
+				return // VIP socket closed → shutting down
+			}
+			r.log.Debug("udp relay reply dropped", "vip", r.key.String(), "err", err)
+			continue
 		}
 		r.touch(fl)
 	}
+}
+
+// endFlow removes fl, whose upstream socket broke, un-counts it and closes the
+// socket. A flow the sweeper or Close already removed is only closed again.
+func (r *udpRelay) endFlow(fl *udpFlow) {
+	r.mu.Lock()
+	if r.flows[fl.client] == fl {
+		delete(r.flows, fl.client)
+		r.releaseFlowLocked(fl)
+	}
+	r.mu.Unlock()
+	_ = fl.upstream.Close()
 }
 
 // touch stamps fl as active now: one atomic store of the monotonic offset from

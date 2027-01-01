@@ -57,6 +57,17 @@ limitations under the License.
 //     end. TCP connections it already accepted are not closed and run on while the
 //     VIP keeps its alias, which is until the Service's last port closes.
 //
+// # Accept errors
+//
+// A loop that accepts connections (ClusterIP, NodePort and vm pod relay listeners)
+// or reads the UDP VIP socket ends only when its socket is closed on purpose. A
+// temporary error, such as running out of file descriptors, is retried with a
+// back-off and logged at a limited rate (retryListener). On any other error the loop
+// closes the socket, so the kernel stops completing handshakes nobody accepts, and
+// the socket's owner (the port worker, or the vm pod relay's reconcile) opens it
+// again after a delay. Only the broken socket is closed: the port's other
+// listeners, a NodePort's other addresses and other pods' relays go on.
+//
 // # NodePort
 //
 // A Service port with a non-zero NodePort additionally opens NodePort TCP
