@@ -67,8 +67,9 @@ const MaxRelayPorts = 32
 //   - reconcile runs on the relay goroutine (Run), kicked by every generation and
 //     by a retry timer. It opens what is missing, closes listeners for ports that
 //     left the set, and retries a failed bind with backoff (the alias may not be up
-//     yet, or the bind may lose a race). Binds happen outside the lock, so a slow
-//     netd round-trip never stalls retire.
+//     yet, or the bind may lose a race). A listener whose socket breaks is dropped
+//     by its accept loop, so the pass the same timer runs next opens it again.
+//     Binds happen outside the lock, so a slow netd round-trip never stalls retire.
 //
 // # Refusals (fail closed)
 //
@@ -97,7 +98,10 @@ type podRelays struct {
 	broadcast netip.Addr
 
 	kick chan struct{}
-	wg   sync.WaitGroup
+	// broken wakes run after an accept loop closed and dropped its own listener
+	// because the socket broke. It has a buffer of one.
+	broken chan struct{}
+	wg     sync.WaitGroup
 
 	mu     sync.Mutex
 	relays map[netip.Addr]*podRelay
@@ -129,6 +133,7 @@ func newPodRelays(p *Proxy, vmnet netip.Prefix) *podRelays {
 		p:      p,
 		vmnet:  vmnet.Masked(),
 		kick:   make(chan struct{}, 1),
+		broken: make(chan struct{}, 1),
 		relays: make(map[netip.Addr]*podRelay),
 		warned: make(map[netip.Addr]time.Time),
 	}
@@ -189,10 +194,14 @@ func (m *podRelays) run(ctx context.Context) {
 	retry.Stop()
 	defer retry.Stop()
 	backoff := openRetryInitial
+	var reopen reopenBackoff
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.broken:
+			retry.Reset(reopen.next(m.p.now()))
+			continue
 		case <-m.kick:
 		case <-retry.C:
 		}
@@ -365,7 +374,7 @@ func (m *podRelays) open(ctx context.Context, r *podRelay, port uint16) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", ap, err)
 	}
-	ln := tcpseg.WrapListener(raw)
+	ln := tcpseg.WrapListener(newRetryListener(raw, m.p.logger()))
 	if !r.addListener(port, ln) {
 		_ = ln.Close()
 		return nil
@@ -375,12 +384,18 @@ func (m *podRelays) open(ctx context.Context, r *podRelay, port uint16) error {
 	return nil
 }
 
-// serve accepts on one relay listener until it is closed.
+// serve accepts on one relay listener until it is closed. If the socket breaks
+// instead, serve closes it, drops it from r and has run open the port again.
+// Temporary accept errors do not reach it (see retryListener).
 func (m *podRelays) serve(r *podRelay, ln net.Listener, port uint16) {
 	defer m.wg.Done()
 	for {
 		c, err := ln.Accept()
 		if err != nil {
+			if m.p.acceptFailed(ln, err) {
+				r.dropListener(port, ln)
+				signal(m.broken)
+			}
 			return
 		}
 		if !r.track(c) {
@@ -472,6 +487,16 @@ func (r *podRelay) addListener(port uint16, ln net.Listener) bool {
 	}
 	r.listeners[port] = ln
 	return true
+}
+
+// dropListener forgets ln, which its accept loop has closed, unless the port has
+// another listener by now.
+func (r *podRelay) dropListener(port uint16, ln net.Listener) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.listeners[port] == ln {
+		delete(r.listeners, port)
+	}
 }
 
 // track records c as relayed, reporting false (the caller closes c) once the relay
