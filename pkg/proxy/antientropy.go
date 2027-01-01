@@ -48,6 +48,12 @@ const (
 	// pass follows an elapsed backoff.
 	relistBackoffInitial = time.Minute
 	relistBackoffMax     = 15 * time.Minute
+	// relistRetryInitial and relistRetryMax bound how soon after a relist that
+	// failed the next may start; the delay doubles per failure. It is shorter than
+	// the backoff above, because the store still diverges. It resets when a relist
+	// succeeds, and once a clean pass follows an elapsed delay.
+	relistRetryInitial = 30 * time.Second
+	relistRetryMax     = 5 * time.Minute
 	// relistSyncTimeout bounds the wait for a replacement informer set to sync.
 	relistSyncTimeout = time.Minute
 )
@@ -612,25 +618,37 @@ func (w *Watcher) settleRepaired(divs map[string][]portDivergence) {
 
 // maybeRelist replaces the informers unless this divergence episode already did
 // or the backoff since the previous relist has not elapsed. A relist that fails
-// does not count: the next diverging pass tries again.
+// does not count for either: the first diverging pass after the retry delay tries
+// again. That delay runs from the end of the failed attempt, which may itself have
+// waited relistSyncTimeout with Synced false.
 func (w *Watcher) maybeRelist(ctx context.Context) {
-	if w.episodeRelisted || time.Now().Before(w.nextRelist) {
+	now := w.now()
+	if w.episodeRelisted || now.Before(w.nextRelist) || now.Before(w.nextRelistRetry) {
 		return
 	}
-	if w.relist(ctx) {
-		w.episodeRelisted = true
-		w.nextRelist = time.Now().Add(w.relistBackoff)
-		w.relistBackoff = min(2*w.relistBackoff, relistBackoffMax)
+	if !w.relist(ctx) {
+		w.nextRelistRetry = w.now().Add(w.relistRetryDelay)
+		w.relistRetryDelay = min(2*w.relistRetryDelay, relistRetryMax)
+		return
 	}
+	w.episodeRelisted = true
+	w.nextRelist = w.now().Add(w.relistBackoff)
+	w.relistBackoff = min(2*w.relistBackoff, relistBackoffMax)
+	w.relistRetryDelay = relistRetryInitial
 }
 
 // endEpisode records a clean pass: the next divergence starts a new episode, and
-// the backoff resets once it has elapsed without a divergence in between.
+// the backoff and the retry delay each reset once elapsed without a divergence in
+// between.
 func (w *Watcher) endEpisode() {
 	w.episodeRelisted = false
 	w.breakerWarned = false
-	if !w.nextRelist.IsZero() && !time.Now().Before(w.nextRelist) {
+	now := w.now()
+	if !now.Before(w.nextRelist) {
 		w.relistBackoff = relistBackoffInitial
+	}
+	if !now.Before(w.nextRelistRetry) {
+		w.relistRetryDelay = relistRetryInitial
 	}
 }
 

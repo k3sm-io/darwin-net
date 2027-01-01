@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -67,8 +68,8 @@ func passWithFailingRelist(w *Watcher, down *atomic.Bool) bool {
 // name one port: the store still holds the deleted one, without a Ready backend,
 // while the API has given its ClusterIP to another. Whichever is repaired first
 // (the pass goes by name), the port's listener is never closed and it ends with
-// the live owner's backend. A relist that fails is tried again by the next pass
-// of the same episode.
+// the live owner's backend. A relist that fails is tried again in the same
+// episode, once its retry delay has passed.
 func TestRepairOfAStaleServiceSparesTheLiveOwner(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -104,6 +105,8 @@ func TestRepairOfAStaleServiceSparesTheLiveOwner(t *testing.T) {
 			if !ok {
 				t.Fatalf("the proxy binds through a %T, want the in-memory binder", w.proxy.binder)
 			}
+			clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+			w.now = clk.now
 			first := binder.waitBound(t, 1)
 
 			// check asserts the port is the live owner's and was open throughout.
@@ -131,6 +134,7 @@ func TestRepairOfAStaleServiceSparesTheLiveOwner(t *testing.T) {
 				if n := w.relists.Load(); n != 0 {
 					t.Fatalf("relists = %d with the API down, want 0", n)
 				}
+				clk.advance(relistRetryInitial)
 			}
 			if !w.antiEntropyPass(ctx) {
 				t.Fatal("the stale Service was not reported as a divergence")
@@ -196,7 +200,9 @@ func TestAntiEntropyRepairsALostNodePortChange(t *testing.T) {
 			down := apiOutage(client)
 			lister := fixedLister{svcs: []corev1.Service{*after}, slices: []discoveryv1.EndpointSlice{*sl}}
 			h := &captureHandler{}
+			clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 			w := NewWatcher(client, px, slog.New(h), withLiveLister(lister), withConfirmDelay(0))
+			w.now = clk.now
 			if err := w.informers().svcs.GetStore().Add(before); err != nil {
 				t.Fatalf("seed service: %v", err)
 			}
@@ -249,7 +255,9 @@ func TestAntiEntropyRepairsALostNodePortChange(t *testing.T) {
 				}
 			}
 
-			// A store that lacks the change diverges until a relist replaces it.
+			// A store that lacks the change diverges until a relist replaces it, which
+			// the next pass tries again.
+			clk.advance(relistRetryInitial)
 			if got := w.antiEntropyPass(ctx); got == tt.storeHasIt {
 				t.Errorf("the pass after the repair reports a divergence: %v, want %v", got, !tt.storeHasIt)
 			}
@@ -402,5 +410,73 @@ func TestRepairReturnsAPortTakenAfterTheListWasRead(t *testing.T) {
 			w.repairDiverging(live, divs)
 			assertRoutesTo(t, w, tbl, key, "10.42.0.6:8080", "after the repair")
 		})
+	}
+}
+
+// TestFailedRelistBacksOff pins the retry of a relist that fails while the store
+// keeps diverging: no pass starts another before the retry delay has passed, the
+// delay doubles up to its cap, the sync signal is given back each time, and the
+// relist that succeeds resets it.
+func TestFailedRelistBacksOff(t *testing.T) {
+	t.Parallel()
+	svc, sl := orderService(orderVIP, orderPort), orderSlice("10.42.0.5", 8080)
+	client := fake.NewSimpleClientset(svc.DeepCopy(), sl.DeepCopy())
+	down := apiOutage(client)
+	h := &captureHandler{}
+	lister := fixedLister{svcs: []corev1.Service{*svc.DeepCopy()}, slices: []discoveryv1.EndpointSlice{*sl.DeepCopy()}}
+	// The store lacks the slice, so every pass diverges until a relist succeeds.
+	w, _ := seededWatcher(t, client, lister, h, svc)
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	w.now = clk.now
+	w.setSynced(true)
+
+	// pass runs one diverging pass with the API down and asserts how many relists
+	// have failed so far.
+	pass := func(when string, want int) {
+		t.Helper()
+		if !passWithFailingRelist(w, down) {
+			t.Fatalf("%s: the store does not diverge; the fixture is wrong", when)
+		}
+		failed := 0
+		for _, r := range h.warns() {
+			if r.Message == "anti-entropy relist: replacement informers did not sync; keeping the current ones" {
+				failed++
+			}
+		}
+		if failed != want {
+			t.Fatalf("%s: %d relists have failed, want %d", when, failed, want)
+		}
+		if w.episodeRelisted {
+			t.Errorf("%s: a failed relist counts for the episode", when)
+		}
+		if !w.Synced() {
+			t.Errorf("%s: a failed relist left Synced() false", when)
+		}
+	}
+	pass("first pass", 1)
+	for i, delay := range []time.Duration{
+		30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute,
+	} {
+		pass("right after failure "+strconv.Itoa(i+1), i+1)
+		clk.advance(delay - time.Nanosecond)
+		pass("just before the delay after failure "+strconv.Itoa(i+1), i+1)
+		clk.advance(time.Nanosecond)
+		pass("after the delay of failure "+strconv.Itoa(i+1), i+2)
+	}
+
+	// The API is back, but the delay still holds.
+	ctx := context.Background()
+	if !w.antiEntropyPass(ctx) || w.relists.Load() != 0 {
+		t.Fatalf("relists = %d before the retry delay passed, want 0", w.relists.Load())
+	}
+	clk.advance(relistRetryMax)
+	if !w.antiEntropyPass(ctx) || w.relists.Load() != 1 {
+		t.Fatalf("relists = %d after the retry delay passed, want 1", w.relists.Load())
+	}
+	if w.relistRetryDelay != relistRetryInitial {
+		t.Errorf("the retry delay is %v after a relist succeeded, want %v", w.relistRetryDelay, relistRetryInitial)
+	}
+	if w.antiEntropyPass(ctx) {
+		t.Error("the relisted store still diverges")
 	}
 }

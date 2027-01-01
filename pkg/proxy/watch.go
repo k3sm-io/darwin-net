@@ -79,12 +79,17 @@ type Watcher struct {
 	// episodeRelisted, nextRelist and relistBackoff throttle relist to at most once
 	// per divergence episode (a run of consecutive diverging passes), and no sooner
 	// than relistBackoff after the previous relist; one that failed counts for
-	// neither. They are touched only by the anti-entropy goroutine, so they need no
-	// lock. relists counts completed relists (diagnostics and tests).
-	episodeRelisted bool
-	nextRelist      time.Time
-	relistBackoff   time.Duration
-	relists         atomic.Int64
+	// neither, and nextRelistRetry and relistRetryDelay hold off the next attempt
+	// instead. They are touched only by the anti-entropy goroutine, so they need no
+	// lock. now is the clock they are read against; it is set at construction (tests
+	// replace it). relists counts completed relists (diagnostics and tests).
+	episodeRelisted  bool
+	nextRelist       time.Time
+	relistBackoff    time.Duration
+	nextRelistRetry  time.Time
+	relistRetryDelay time.Duration
+	now              func() time.Time
+	relists          atomic.Int64
 
 	// divWarned holds the keys whose divergence Warn has fired in their current
 	// episode (a key leaves it on the first pass where it no longer diverges);
@@ -242,6 +247,8 @@ func NewWatcher(client kubernetes.Interface, proxy *Proxy, log *slog.Logger, opt
 		lister:           clientLister{client: client},
 		confirmDelay:     antiEntropyConfirmDelay,
 		relistBackoff:    relistBackoffInitial,
+		relistRetryDelay: relistRetryInitial,
+		now:              time.Now,
 		divWarned:        make(map[PortKey]bool),
 		repairedFromLive: make(map[string]bool),
 	}
