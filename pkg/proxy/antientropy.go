@@ -18,6 +18,8 @@ package proxy
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strconv"
 	"time"
 
@@ -140,6 +142,18 @@ func (v serviceView) addSlice(sl *discoveryv1.EndpointSlice) {
 	}
 	key := sl.Namespace + "/" + name
 	v.slices[key] = append(v.slices[key], sl)
+}
+
+// servedPorts returns the routing-table key of every port any Service of v is
+// served on.
+func (v serviceView) servedPorts() map[PortKey]struct{} {
+	out := make(map[PortKey]struct{}, len(v.svcs))
+	for _, svc := range v.svcs {
+		for _, k := range servedKeys(svc) {
+			out[k] = struct{}{}
+		}
+	}
+	return out
 }
 
 // listLive reads the live view through the lister.
@@ -294,9 +308,7 @@ func (w *Watcher) antiEntropyPass(ctx context.Context) bool {
 		w.maybeRelist(ctx)
 		return true
 	}
-	for key, ds := range divs {
-		w.repairService(key, live, ds)
-	}
+	w.repairDiverging(live, divs)
 	w.maybeRelist(ctx)
 	return true
 }
@@ -379,13 +391,47 @@ func anyBackend(sets map[PortKey]BackendSet) bool {
 	return false
 }
 
-// repairService reconciles the Service key from the live view: its live ports
-// get their live backend sets, and any diverging port the live Service no longer
-// serves is deleted. It holds the Service's reconcile stripe, like every other
-// delivery, and first re-checks the store under it: when the store already holds
-// a newer object for the Service than the live lists were served at (a watch
-// event landed in the confirm gap), the store wins and the repair is skipped.
-func (w *Watcher) repairService(key string, live serviceView, ds []Divergence) {
+// repairDiverging brings the routing table to the live view for every diverging
+// Service, in name order: first every delete, then every apply, so no delete can
+// follow the apply of a Service that took a port over.
+func (w *Watcher) repairDiverging(live serviceView, divs map[string][]Divergence) {
+	served := live.servedPorts()
+	keys := slices.Sorted(maps.Keys(divs))
+	for _, key := range keys {
+		w.repairDeletes(key, live, divs[key], served)
+	}
+	for _, key := range keys {
+		w.repairService(key, live)
+	}
+}
+
+// repairDeletes tears down the diverging ports of the Service key that no live
+// Service serves. served is the live view's servedPorts: a PortKey does not name
+// its owner, so a port the stored Service lost may already be another live
+// Service's, and is then left for that one's apply to take over. Like
+// repairService it skips a Service whose stored object is newer than the live
+// lists.
+func (w *Watcher) repairDeletes(key string, live serviceView, ds []Divergence, served map[PortKey]struct{}) {
+	mu := w.serviceStripe(key)
+	mu.Lock()
+	defer mu.Unlock()
+	if obj, _ := w.storeNewerThan(key, live); obj != "" {
+		return // repairService logs it
+	}
+	for _, d := range ds {
+		if _, ok := served[d.Key]; !ok {
+			w.proxy.ReconcileDelete(d.Key)
+		}
+	}
+}
+
+// repairService delivers the live ports of the Service key with their live
+// backend sets; repairDeletes has removed the ports it no longer has. It holds
+// the Service's reconcile stripe, like every other delivery, and first re-checks
+// the store under it: when the store already holds a newer object for the Service
+// than the live lists were served at (a watch event landed in the confirm gap),
+// the store wins and the repair is skipped.
+func (w *Watcher) repairService(key string, live serviceView) {
 	mu := w.serviceStripe(key)
 	mu.Lock()
 	defer mu.Unlock()
@@ -394,14 +440,8 @@ func (w *Watcher) repairService(key string, live serviceView, ds []Divergence) {
 			"service", key, "object", obj, "resourceVersion", rv)
 		return
 	}
-	liveSets := w.backendSets(key, live)
 	if svc := live.svcs[key]; svc != nil {
 		w.applyService(svc, live.slices[key])
-	}
-	for _, d := range ds {
-		if _, ok := liveSets[d.Key]; !ok {
-			w.proxy.ReconcileDelete(d.Key)
-		}
 	}
 	w.repairedFromLive[key] = true
 }
@@ -452,13 +492,14 @@ func (w *Watcher) settleRepaired(divs map[string][]Divergence) {
 }
 
 // maybeRelist replaces the informers unless this divergence episode already did
-// or the backoff since the previous relist has not elapsed.
+// or the backoff since the previous relist has not elapsed. A relist that fails
+// does not count: the next diverging pass tries again.
 func (w *Watcher) maybeRelist(ctx context.Context) {
 	if w.episodeRelisted || time.Now().Before(w.nextRelist) {
 		return
 	}
-	w.episodeRelisted = true
 	if w.relist(ctx) {
+		w.episodeRelisted = true
 		w.nextRelist = time.Now().Add(w.relistBackoff)
 		w.relistBackoff = min(2*w.relistBackoff, relistBackoffMax)
 	}
@@ -478,8 +519,10 @@ func (w *Watcher) endEpisode() {
 // Service from it. The new set's handlers stay silent until it has synced and is
 // swapped in; the old set keeps serving events until then, and is stopped right
 // after. The swap holds swapMu exclusively, so no handler of the old set is
-// delivering across it. A port the old store held but the new one does not (a lost
-// Service delete or update) is torn down. It reports whether the swap happened.
+// delivering across it. A port the old store held but no Service in the new one
+// has (a lost Service delete or update) is torn down; one that went to another
+// Service stays open and is taken over when that Service is applied. It reports
+// whether the swap happened.
 func (w *Watcher) relist(ctx context.Context) bool {
 	old := w.informers()
 	next := newInformerSet(w.client)
@@ -507,8 +550,12 @@ func (w *Watcher) relist(ctx context.Context) bool {
 	w.relists.Add(1)
 
 	fresh := storeView(next)
+	served := fresh.servedPorts()
 	for key, svc := range storeView(old).svcs {
-		w.dropKeys(key, lostKeys(svc, fresh.svcs[key]))
+		w.dropKeys(key, slices.DeleteFunc(servedKeys(svc), func(k PortKey) bool {
+			_, ok := served[k]
+			return ok
+		}))
 	}
 	if w.applyStore(ctx, next) {
 		w.setSynced(true)

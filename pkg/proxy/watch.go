@@ -78,9 +78,9 @@ type Watcher struct {
 
 	// episodeRelisted, nextRelist and relistBackoff throttle relist to at most once
 	// per divergence episode (a run of consecutive diverging passes), and no sooner
-	// than relistBackoff after the previous relist. They are touched only by the
-	// anti-entropy goroutine, so they need no lock. relists counts completed
-	// relists (diagnostics and tests).
+	// than relistBackoff after the previous relist; one that failed counts for
+	// neither. They are touched only by the anti-entropy goroutine, so they need no
+	// lock. relists counts completed relists (diagnostics and tests).
 	episodeRelisted bool
 	nextRelist      time.Time
 	relistBackoff   time.Duration
