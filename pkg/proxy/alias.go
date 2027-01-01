@@ -80,8 +80,9 @@ func newSharedAliases(mgr aliasManager) *sharedAliases {
 }
 
 // Ensure ensures the alias and, on success, records one hold on it. It always
-// calls the underlying manager, so an alias removed behind the proxy's back is
-// restored by the next port that opens.
+// calls the underlying manager, so with the netd manager an alias removed behind
+// the proxy's back is restored by the next port that opens (lo0AliasManager
+// answers from its own record and does not look).
 func (s *sharedAliases) Ensure(ctx context.Context, ip netip.Addr) error {
 	b := ip.As16()
 	st := &s.stripes[b[15]%aliasStripes]

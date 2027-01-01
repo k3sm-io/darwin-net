@@ -17,8 +17,11 @@ limitations under the License.
 package proxy
 
 import (
+	"context"
 	"log/slog"
+	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 
 	netv1 "k3sm.io/apis/net/v1"
@@ -77,5 +80,47 @@ func TestVIPAliasOutlivesOnePort(t *testing.T) {
 				t.Errorf("the alias of %s was removed %d times, want %d", vip, n, tt.wantRemoves)
 			}
 		})
+	}
+}
+
+// refusingBinder is a recordingBinder that refuses to bind one address.
+type refusingBinder struct {
+	*recordingBinder
+	refuse netip.AddrPort
+}
+
+func (b refusingBinder) Listen(ctx context.Context, network string, addr netip.AddrPort) (net.Listener, error) {
+	if addr == b.refuse {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EADDRINUSE}
+	}
+	return b.recordingBinder.Listen(ctx, network, addr)
+}
+
+// TestVIPAliasOutlivesAFailedSibling pins that a port that cannot be bound does
+// not take the alias away from a port of the same VIP that is open.
+func TestVIPAliasOutlivesAFailedSibling(t *testing.T) {
+	t.Parallel()
+	vip := netip.MustParseAddr("10.43.0.63")
+	alias := newNoopAliasManager()
+	binder := refusingBinder{recordingBinder: newRecordingBinder(), refuse: netip.AddrPortFrom(vip, 443)}
+	p := New(NewRoutingTable(netip.Prefix{}), withAliasManager(alias), withBinder(binder), WithLogger(slog.New(slog.DiscardHandler)))
+	startProxy(t, p)
+	for _, port := range []int32{80, 443} {
+		if err := p.Reconcile(vip.String(), &netv1.ServicePort{Port: port, Protocol: netv1.ProtocolTCP}, nil); err != nil {
+			t.Fatalf("reconcile port %d: %v", port, err)
+		}
+		// Each worker has made its first attempt to open once the barrier returns.
+		if err := p.barrier(context.Background()); err != nil {
+			t.Fatalf("barrier: %v", err)
+		}
+	}
+	if n := alias.ensures(vip); n < 2 {
+		t.Fatalf("the alias was ensured %d times, want one per port: the second port never tried to open", n)
+	}
+	if n := alias.removes(vip); n != 0 {
+		t.Errorf("the alias was removed %d times while port 80 is open, want 0", n)
+	}
+	if got := binder.openAddrs(); len(got) != 1 || got[0] != "10.43.0.63:80" {
+		t.Errorf("open listeners = %v, want [10.43.0.63:80]", got)
 	}
 }
