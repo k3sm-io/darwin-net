@@ -37,7 +37,8 @@
  *               shim ends the run instead of waiting out every dial
  *   forks       children forked one by one while the threads dial. Each dials
  *               once, reports, and then stays alive until the run is over
- *   guard-port  the shim's guard port; read only when forks is not 0
+ *   guard-port  the shim's guard port, for the LEAK check when forks is not 0;
+ *               0 leaves it out, for a case where the server holds that port
  *   own         a listener this process opens at <address>:<port> first: plain,
  *               or reuseport (SO_REUSEPORT set)
  *   address     a v4 or v6 literal; a wildcard is moved by the shim's bind rung
@@ -501,7 +502,7 @@ int main(int argc, char **argv) {
     }
     int leak = 0;
     if (forks > 0) {
-        leak = still_bound(SOCK_DGRAM, guard_port) + 2 * still_bound(g_type, g_port);
+        leak = (guard_port != 0 && still_bound(SOCK_DGRAM, guard_port)) + 2 * still_bound(g_type, g_port);
     }
     printf("RESULT DIALS=%d LOOP=%d POD=%d FAILED=%d ERRNO=%d LEAK=%d\n",
            threads * g_rounds + forks, sum.loop, sum.pod, sum.failed, sum.err, leak);

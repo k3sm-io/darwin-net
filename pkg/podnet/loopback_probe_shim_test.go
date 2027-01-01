@@ -83,6 +83,10 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 		{name: "nobody holds the port, processes/tcp", network: "tcp", procs: 4, threads: 1, rounds: 1000, contended: true},
 		{name: "nobody holds the port, processes/udp", network: "udp", procs: 4, threads: 1, rounds: 1000, contended: true},
 		{name: "fork during dials/tcp", network: "tcp", procs: 1, threads: 2, rounds: 500, forks: 32, contended: true},
+		// With the guard taken, one thread sits on the in-process lock for a whole
+		// wait while the others run out of theirs and probe without it, which is
+		// when a fork once copied a probe into a child.
+		{name: "fork during dials, many threads, guard port taken/tcp", network: "tcp", guardTaken: true, procs: 1, threads: 16, rounds: 250, forks: 32, contended: true},
 
 		// A probe that shared the port with SO_REUSEPORT would miss these two.
 		{name: "reuseport listener in another process/tcp", network: "tcp", other: "reuseport", procs: 2, threads: 4, rounds: 100, wantPod: true},
@@ -109,9 +113,10 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 			if tc.guardTaken || tc.onGuardPort || tc.forks > 0 {
 				guard = probeGuardPort(t)
 			}
-			serverPort, heldGuard, other := 0, 0, tc.other
+			serverPort, heldGuard, leakGuard, other := 0, 0, guard, tc.other
 			if tc.guardTaken || tc.onGuardPort {
 				heldGuard = guard
+				leakGuard = 0 // the server holds it, so it says nothing about a child
 			}
 			if tc.onGuardPort {
 				serverPort = guard
@@ -127,12 +132,15 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 				maxFail = dials / 100
 			}
 			args := []string{tc.network}
-			for _, n := range []int{port, tc.threads, tc.rounds, maxFail, tc.forks, guard} {
+			for _, n := range []int{port, tc.threads, tc.rounds, maxFail, tc.forks, leakGuard} {
 				args = append(args, strconv.Itoa(n))
 			}
 			args = append(args, tc.own...)
 
-			for i, run := range runProbeDiallers(t, dylib, harness, tc.procs, tc.guardTaken, args) {
+			// No trace in a case that forks: a child of a threaded process must not
+			// touch stdio, and the trace writes to stderr.
+			trace := tc.guardTaken && tc.forks == 0
+			for i, run := range runProbeDiallers(t, dylib, harness, tc.procs, trace, args) {
 				var planned, loop, pod, failed, errno, leak int
 				if _, err := fmt.Sscanf(run.result, "RESULT DIALS=%d LOOP=%d POD=%d FAILED=%d ERRNO=%d LEAK=%d",
 					&planned, &loop, &pod, &failed, &errno, &leak); err != nil {
@@ -150,7 +158,7 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 				if leak != 0 {
 					t.Errorf("dialler %d: LEAK=%d: a forked child holds the guard (1), a probe of the dialled port (2) or both (3)", i, leak)
 				}
-				if want := fmt.Sprintf("probe guard %s:%d stayed busy", probePodIP, guard); tc.guardTaken && !strings.Contains(run.stderr, want) {
+				if want := fmt.Sprintf("probe guard %s:%d stayed busy", probePodIP, guard); trace && !strings.Contains(run.stderr, want) {
 					t.Errorf("dialler %d: trace lacks %q:\n%s", i, want, run.stderr)
 				}
 			}
