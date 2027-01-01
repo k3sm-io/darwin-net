@@ -258,7 +258,7 @@ func TestRepairKeepsANewerStoreObject(t *testing.T) {
 			if len(divs["default/web"]) == 0 {
 				t.Fatal("the fixture does not diverge")
 			}
-			w.repairService("default/web", live, divs["default/web"])
+			w.repairDiverging(live, divs)
 			if tt.wantKept {
 				assertBackendsStay(t, tbl, key, 2, 200*time.Millisecond)
 				return

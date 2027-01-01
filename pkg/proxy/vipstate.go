@@ -181,10 +181,12 @@ type Divergence struct {
 // is the same as a key with an empty set there, so a Service with no Ready
 // endpoint is not a divergence from a table with no entry for it.
 //
-// It is the one comparison between a source of truth (want: an API list) and a
-// derived view (have: an informer store, or the routing table), shared by the
-// Watcher's periodic check and the node status row, so the two never disagree on
-// what counts as drift.
+// It is the one comparison of backends between a source of truth (want: an API
+// list) and a derived view (have: an informer store, or the routing table), shared
+// by the Watcher's periodic check and the node status row, so the two never
+// disagree on which backends have drifted. The periodic check counts more as
+// drift, which this function does not see: a port only one view serves, even with
+// no Ready backend, and a changed nodePort.
 func DiffBackendSets(want, have map[PortKey]BackendSet) []Divergence {
 	var out []Divergence
 	visit := func(key PortKey) {

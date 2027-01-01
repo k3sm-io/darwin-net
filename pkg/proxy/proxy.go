@@ -73,11 +73,12 @@ const udpFlowIdleTimeout = 30 * time.Second
 //     when a worker exits on its own delete event (the only other mutator besides
 //     shutdown(), which clears the whole map). Reconcile callers otherwise send on
 //     a worker's channel without holding mu beyond the lookup.
-//   - A worker that receives a delete event (nil port) removes itself from the
-//     map and closes w.stop before it returns, under one removeWorker critical
-//     section, so a caller blocked mid-send to a dying worker unblocks instead
-//     of hanging, and a caller arriving after removal spawns a fresh worker
-//     instead of reaching a dead one (see removeWorker for the race proof).
+//   - A worker that receives a delete event (nil port) tears its port down and
+//     exits only if no later event is on its way to it: senders count themselves
+//     in w.sent under mu, and removeWorker compares that count in the same
+//     critical section that takes the worker out of the map. So no event is left
+//     unread in a dead worker's channel, and a caller arriving after removal
+//     spawns a fresh worker (see removeWorker for the race proof).
 //   - The RoutingTable has its own internal lock and is shared read-only by the
 //     accept paths and written by the workers.
 type Proxy struct {
@@ -398,6 +399,8 @@ func New(table *RoutingTable, opts ...Option) *Proxy {
 	for _, o := range opts {
 		o(p)
 	}
+	// The ports of one Service share their VIP's alias (see sharedAliases).
+	p.alias = newSharedAliases(p.alias)
 	p.np = newNodePortSet(p.nodePortAddrs, p.listenNodePort)
 	// An option cannot leave the aggregate invalid (WithClusterPodCIDR ignores an
 	// invalid prefix), but a zero-value Proxy assembled another way could: restore
@@ -505,6 +508,12 @@ type portWorker struct {
 	ch   chan portEvent
 	stop chan struct{}
 	done chan struct{}
+	// sent counts the events callers have committed to send on ch, each counted
+	// before its send. Guarded by Proxy.mu.
+	sent uint64
+	// nodePort is the nodePort the last applied event asked for, 0 for none. Only
+	// the worker's goroutine writes it; Proxy.nodePorts reads it.
+	nodePort atomic.Int32
 }
 
 // portEvent is a desired-state update for one ClusterIP:port delivered to its
@@ -657,7 +666,7 @@ func (p *Proxy) reconcileServicePort(svc serviceRef, clusterIP string, port *net
 		p.log.Debug("infra VIP exempt from proxy ownership (node-local binder owns it)", "vip", key.String())
 		return nil
 	}
-	w := p.worker(key)
+	w := p.worker(key) // counts the send below in w.sent
 	if w == nil {
 		return errors.New("proxy: shutting down")
 	}
@@ -689,11 +698,18 @@ func (p *Proxy) barrier(ctx context.Context) error {
 	p.mu.Unlock()
 	for _, w := range ws {
 		done := make(chan struct{})
+		p.mu.Lock()
+		w.sent++
+		p.mu.Unlock()
 		select {
 		case w.ch <- portEvent{barrier: done}:
 		case <-w.stop:
 			continue
 		case <-ctx.Done():
+			// Never sent: take the count back, or the worker would wait for it.
+			p.mu.Lock()
+			w.sent--
+			p.mu.Unlock()
 			return ctx.Err()
 		}
 		select {
@@ -706,11 +722,37 @@ func (p *Proxy) barrier(ctx context.Context) error {
 	return nil
 }
 
+// nodePorts returns the nodePort of every port that has a worker, 0 for a port
+// without one: the value its last applied event asked for. A listener that cannot
+// be bound yet counts as served, because its worker already retries it and
+// delivering the same value again would not help.
+func (p *Proxy) nodePorts() map[PortKey]int32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[PortKey]int32, len(p.workers))
+	for key, w := range p.workers {
+		out[key] = w.nodePort.Load()
+	}
+	return out
+}
+
+// servedNodePort returns the nodePort the proxy serves for port, 0 for none: a UDP
+// port has no NodePort listener whatever it asks for (see openListener).
+func servedNodePort(port *netv1.ServicePort) int32 {
+	if port.Protocol == netv1.ProtocolUDP {
+		return 0
+	}
+	return port.NodePort
+}
+
 // ReconcileDelete tells the worker for clusterIP:port/proto to tear down its
 // listeners and exit.
 func (p *Proxy) ReconcileDelete(key PortKey) {
 	p.mu.Lock()
 	w := p.workers[key]
+	if w != nil {
+		w.sent++
+	}
 	p.mu.Unlock()
 	if w == nil {
 		return
@@ -721,7 +763,8 @@ func (p *Proxy) ReconcileDelete(key PortKey) {
 	}
 }
 
-// worker returns the worker for key, starting it if necessary. It returns nil if
+// worker returns the worker for key, starting it if necessary, and counts one
+// event in its sent: the caller must go on to send exactly one. It returns nil if
 // the proxy is shutting down.
 func (p *Proxy) worker(key PortKey) *portWorker {
 	p.mu.Lock()
@@ -732,6 +775,7 @@ func (p *Proxy) worker(key PortKey) *portWorker {
 	default:
 	}
 	if w, ok := p.workers[key]; ok {
+		w.sent++
 		return w
 	}
 	w := &portWorker{
@@ -739,39 +783,41 @@ func (p *Proxy) worker(key PortKey) *portWorker {
 		ch:   make(chan portEvent, 16),
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
+		sent: 1,
 	}
 	p.workers[key] = w
 	go p.runWorker(w)
 	return w
 }
 
-// removeWorker deletes w from the workers map — a compare-and-delete against the
-// current entry for w.key, since shutdown() (the other map mutator) may have
-// already cleared the whole map concurrently — and, only if this call actually
-// removed the entry, closes w.stop.
+// removeWorker takes w out of the workers map and closes w.stop, unless an event
+// w has not received yet is on its way, and reports whether w must exit. received
+// is how many events w has read from its channel.
 //
-// The compare-and-delete and the close-iff-removed decision share the p.mu
-// critical section that guards worker() and shutdown(), which makes this
+// The comparison, the delete and the close decision share the p.mu critical
+// section that guards every sender's lookup and shutdown(), which makes this
 // race-free two ways:
 //
-//   - Against worker(): a concurrent worker() call either observes w still in
-//     the map (returns w, as if the delete hadn't started) or observes it
-//     already gone (spawns a fresh worker). The closed w.stop covers the first
-//     case — a caller that got w before removeWorker's lock ran is blocked in
-//     ReconcilePolicy/ReconcileDelete's `select { case w.ch <- ev: ; case
-//     <-w.stop: }`; closing w.stop unblocks it instead of leaving it to hang on
-//     w's unread, 16-buffered channel once runWorker has stopped reading it.
+//   - Against a sender: a caller either found w in the map first, and is then
+//     counted in w.sent, so w stays alive to read its event; or it looks after
+//     the delete and spawns a fresh worker. Without the count, an event sent
+//     between the delete event and this call (a port removed and added back)
+//     would sit unread in the dead worker's buffered channel and be lost.
 //   - Against shutdown(): shutdown() clears the whole map under p.mu, then
 //     closes w.stop for every worker it captured, outside the lock. Whichever
 //     critical section runs first empties the map for the other, so exactly
 //     one of the two closes w.stop — skipping the close on a failed
 //     compare-and-delete is what prevents a double-close panic on the race.
 //
-// Called exactly once, from runWorker's own delete-event branch, immediately
-// before it returns.
-func (p *Proxy) removeWorker(w *portWorker) {
+// Called only from runWorker, for a worker whose port is torn down; on true the
+// worker returns.
+func (p *Proxy) removeWorker(w *portWorker, received uint64) bool {
 	p.mu.Lock()
 	removed := p.workers[w.key] == w
+	if removed && w.sent != received {
+		p.mu.Unlock()
+		return false
+	}
 	if removed {
 		delete(p.workers, w.key)
 	}
@@ -779,10 +825,15 @@ func (p *Proxy) removeWorker(w *portWorker) {
 	if removed {
 		close(w.stop)
 	}
+	return true
 }
 
 // runWorker is the per-VIP serialized reconcile loop. It is the only goroutine
 // permitted to open or close key's listeners.
+//
+// The nodePort is not part of key, so this loop is also what notices that it
+// changed: the old NodePort listeners are closed and the new ones opened, while
+// the ClusterIP listener stays as it is.
 //
 // A failed open is retried here on its own timer (openRetryInitial..openRetryMax),
 // not left to the next informer event: an event may never come, and a Service whose
@@ -797,18 +848,28 @@ func (p *Proxy) runWorker(w *portWorker) {
 		}
 	}()
 
-	// pending is the desired port whose listener is not open yet; retry fires the
-	// next re-attempt for it. Both are cleared as soon as an open succeeds.
+	// pending is the desired port whose listeners are not all open yet; retry fires
+	// the next re-attempt for it. Both are cleared as soon as an open succeeds.
 	var pending *netv1.ServicePort
 	backoff := openRetryInitial
+	// received counts the events read from w.ch; deleted is true while the last
+	// desired state was a delete, so the worker owns no socket and should exit.
+	var received uint64
+	deleted := false
 	retry := time.NewTimer(openRetryInitial)
 	retry.Stop() // armed only after a failed open (Go 1.23+ Stop admits no stale fire)
 	defer retry.Stop()
 
-	// open attempts the listener for port, arming the retry timer on failure. It is
-	// called only from this goroutine, so it may close over ln/pending/backoff.
+	// open brings the listeners to port's desired state, arming the retry timer on
+	// failure; it does nothing when they are there already. It is called only from
+	// this goroutine, so it may close over ln/pending/backoff.
 	open := func(port *netv1.ServicePort) {
-		l, err := p.openListener(w.key, port)
+		var err error
+		if ln == nil {
+			ln, err = p.openListener(w.key, port) // nil on error
+		} else {
+			err = p.syncNodePort(ln, port)
+		}
 		if err != nil {
 			p.log.Error("open service listener; retrying", "vip", w.key.String(), "retry-in", backoff, "err", err)
 			pending = port
@@ -816,8 +877,8 @@ func (p *Proxy) runWorker(w *portWorker) {
 			backoff = min(2*backoff, openRetryMax)
 			return
 		}
-		ln = l
 		pending = nil
+		retry.Stop()
 		backoff = openRetryInitial
 	}
 
@@ -826,12 +887,16 @@ func (p *Proxy) runWorker(w *portWorker) {
 		case <-w.stop:
 			return
 		case <-retry.C:
-			if ln == nil && pending != nil {
+			if pending != nil {
 				open(pending)
 			}
 		case ev := <-w.ch:
+			received++
 			if ev.barrier != nil {
 				close(ev.barrier)
+				if deleted && p.removeWorker(w, received) {
+					return
+				}
 				continue
 			}
 			if ev.port == nil {
@@ -839,14 +904,21 @@ func (p *Proxy) runWorker(w *portWorker) {
 					ln.Close()
 					ln = nil
 				}
+				pending = nil
+				retry.Stop()
+				backoff = openRetryInitial
 				p.table.Delete(w.key)
-				p.removeWorker(w)
-				return
+				w.nodePort.Store(0)
+				deleted = true
+				if p.removeWorker(w, received) {
+					return
+				}
+				continue // a later event is on its way: serve it
 			}
+			deleted = false
 			p.table.installEndpoints(w.key, ev.svc, ev.endpoints, ev.policy, ev.affinity, ev.source)
-			if ln == nil {
-				open(ev.port)
-			}
+			w.nodePort.Store(servedNodePort(ev.port))
+			open(ev.port)
 		}
 	}
 }
@@ -926,21 +998,48 @@ func (p *Proxy) openListener(key PortKey, port *netv1.ServicePort) (*listener, e
 	l.clusterIP = cl
 	go p.serve(cl, key, internalListener)
 
-	// NodePort listeners, load-balancing to ALL Ready backends via the external
-	// scope (externalTrafficPolicy: Cluster — PickStickyCluster ignores
-	// internalTrafficPolicy: Local while applying ClientIP session affinity over the
-	// Cluster pool; the splice does not preserve client src IP, so eTP:Local is not
-	// honored either).
-	if port.NodePort != 0 {
-		g, err := p.np.open(port.NodePort, func(nl net.Listener) { p.serve(nl, key, externalListener) })
-		if err != nil {
-			_ = cl.Close()
-			_ = p.alias.Remove(ctx, ip)
-			return nil, err
-		}
-		l.nodePorts = g
+	if err := p.syncNodePort(l, port); err != nil {
+		_ = cl.Close()
+		_ = p.alias.Remove(ctx, ip)
+		return nil, err
 	}
 	return l, nil
+}
+
+// syncNodePort makes l's NodePort listeners the ones port asks for. When the
+// nodePort differs from the open one it closes the old listeners first, so a
+// withdrawn NodePort is gone even if the new one cannot be bound yet; connections
+// they accepted keep running. On an error l has no NodePort listener. Only l's
+// worker may call it.
+//
+// NodePort listeners load-balance to ALL Ready backends via the external scope
+// (externalTrafficPolicy: Cluster — PickStickyCluster ignores
+// internalTrafficPolicy: Local while applying ClientIP session affinity over the
+// Cluster pool; the splice does not preserve client src IP, so eTP:Local is not
+// honored either). A UDP port has none (see openListener).
+func (p *Proxy) syncNodePort(l *listener, port *netv1.ServicePort) error {
+	if l.key.Protocol == netv1.ProtocolUDP {
+		return nil
+	}
+	var have int32
+	if l.nodePorts != nil {
+		have = l.nodePorts.port
+	}
+	if have == port.NodePort {
+		return nil
+	}
+	l.nodePorts.close()
+	l.nodePorts = nil
+	if port.NodePort == 0 {
+		return nil
+	}
+	key := l.key
+	g, err := p.np.open(port.NodePort, func(nl net.Listener) { p.serve(nl, key, externalListener) })
+	if err != nil {
+		return err
+	}
+	l.nodePorts = g
+	return nil
 }
 
 // internalListener and externalListener name the accept-path scope threaded through
@@ -1149,8 +1248,10 @@ type listener struct {
 	log     *slog.Logger
 }
 
-// Close shuts the listeners and removes the lo0 alias, leak-free. It tolerates a
-// partially-open listener (nil sockets) so failed opens clean up correctly.
+// Close shuts the listeners and releases the lo0 alias, which goes away with the
+// last open port of the VIP. Connections already accepted on a TCP listener are
+// not closed; a UDP relay's flows are. It tolerates a partially-open listener
+// (nil sockets) so failed opens clean up correctly.
 func (l *listener) Close() {
 	if l.clusterIP != nil {
 		_ = l.clusterIP.Close()
