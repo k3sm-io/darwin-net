@@ -53,8 +53,8 @@ import (
 // (WithAntiEntropyInterval) is the backstop: it compares an uncached LIST against
 // the store, repairs a diverging Service from the live objects, and replaces the
 // informers so the store converges. A pass that finds both serving the same ports
-// with the same Ready backends also removes the routing-table keys that neither
-// explains (dropUnexplained).
+// with the same Ready backends and nodePorts also removes the routing-table keys
+// that neither explains (dropUnexplained).
 type Watcher struct {
 	proxy  *Proxy
 	client kubernetes.Interface
@@ -531,8 +531,8 @@ func (w *Watcher) dropKeys(key string, keys []PortKey) {
 // store lacks, and the store one that is newer than live. The event handlers remove
 // such keys as they arise; this is the backstop for one they missed, run by an
 // anti-entropy pass that found both views serving the same ports with the same
-// Ready backends. Keys installed without a Service name are not the Watcher's and
-// stay.
+// Ready backends and nodePorts. Keys installed without a Service name are not the
+// Watcher's and stay.
 func (w *Watcher) dropUnexplained(live serviceView) {
 	if w.proxy == nil {
 		return

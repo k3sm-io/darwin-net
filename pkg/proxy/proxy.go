@@ -511,6 +511,9 @@ type portWorker struct {
 	// sent counts the events callers have committed to send on ch, each counted
 	// before its send. Guarded by Proxy.mu.
 	sent uint64
+	// nodePort is the nodePort the last applied event asked for, 0 for none. Only
+	// the worker's goroutine writes it; Proxy.nodePorts reads it.
+	nodePort atomic.Int32
 }
 
 // portEvent is a desired-state update for one ClusterIP:port delivered to its
@@ -719,6 +722,29 @@ func (p *Proxy) barrier(ctx context.Context) error {
 	return nil
 }
 
+// nodePorts returns the nodePort of every port that has a worker, 0 for a port
+// without one: the value its last applied event asked for. A listener that cannot
+// be bound yet counts as served, because its worker already retries it and
+// delivering the same value again would not help.
+func (p *Proxy) nodePorts() map[PortKey]int32 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[PortKey]int32, len(p.workers))
+	for key, w := range p.workers {
+		out[key] = w.nodePort.Load()
+	}
+	return out
+}
+
+// servedNodePort returns the nodePort the proxy serves for port, 0 for none: a UDP
+// port has no NodePort listener whatever it asks for (see openListener).
+func servedNodePort(port *netv1.ServicePort) int32 {
+	if port.Protocol == netv1.ProtocolUDP {
+		return 0
+	}
+	return port.NodePort
+}
+
 // ReconcileDelete tells the worker for clusterIP:port/proto to tear down its
 // listeners and exit.
 func (p *Proxy) ReconcileDelete(key PortKey) {
@@ -882,6 +908,7 @@ func (p *Proxy) runWorker(w *portWorker) {
 				retry.Stop()
 				backoff = openRetryInitial
 				p.table.Delete(w.key)
+				w.nodePort.Store(0)
 				deleted = true
 				if p.removeWorker(w, received) {
 					return
@@ -890,6 +917,7 @@ func (p *Proxy) runWorker(w *portWorker) {
 			}
 			deleted = false
 			p.table.installEndpoints(w.key, ev.svc, ev.endpoints, ev.policy, ev.affinity, ev.source)
+			w.nodePort.Store(servedNodePort(ev.port))
 			open(ev.port)
 		}
 	}

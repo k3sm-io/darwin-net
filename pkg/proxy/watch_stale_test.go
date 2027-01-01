@@ -285,16 +285,19 @@ func TestAntiEntropyComparesPortsWithoutBackends(t *testing.T) {
 		// lost takes the Service out of the store, but not out of the table.
 		lost bool
 		gone []int32
+		// portIn is the view the divergence Warn names.
+		portIn string
 	}{
-		{name: "the store still lists a removed port", stored: staleService(svcPort("http", 80), svcPort("old", 81)), gone: []int32{81}},
-		{name: "the store lacks a live Service", stored: staleService(svcPort("http", 80)), lost: true},
+		{name: "the store still lists a removed port", stored: staleService(svcPort("http", 80), svcPort("old", 81)), gone: []int32{81}, portIn: "store only"},
+		{name: "the store lacks a live Service", stored: staleService(svcPort("http", 80)), lost: true, portIn: "API only"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			current := staleService(svcPort("http", 80))
-			w, _ := seededWatcher(t, fake.NewSimpleClientset(current.DeepCopy()), fixedLister{svcs: []corev1.Service{*current}}, &captureHandler{}, tt.stored)
+			h := &captureHandler{}
+			w, _ := seededWatcher(t, fake.NewSimpleClientset(current.DeepCopy()), fixedLister{svcs: []corev1.Service{*current}}, h, tt.stored)
 			if err := w.proxy.barrier(ctx); err != nil {
 				t.Fatalf("barrier: %v", err)
 			}
@@ -310,6 +313,11 @@ func TestAntiEntropyComparesPortsWithoutBackends(t *testing.T) {
 
 			if !w.antiEntropyPass(ctx) {
 				t.Error("a port only one view has was not reported as a divergence")
+			}
+			if warns := h.warns(); len(warns) == 0 {
+				t.Error("the divergence was not logged")
+			} else if got, _ := attr(warns[0], "portIn"); got != tt.portIn {
+				t.Errorf("the divergence Warn has portIn = %q, want %q", got, tt.portIn)
 			}
 			if err := w.proxy.barrier(ctx); err != nil {
 				t.Fatalf("barrier: %v", err)
