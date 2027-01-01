@@ -398,6 +398,8 @@ func New(table *RoutingTable, opts ...Option) *Proxy {
 	for _, o := range opts {
 		o(p)
 	}
+	// The ports of one Service share their VIP's alias (see sharedAliases).
+	p.alias = newSharedAliases(p.alias)
 	p.np = newNodePortSet(p.nodePortAddrs, p.listenNodePort)
 	// An option cannot leave the aggregate invalid (WithClusterPodCIDR ignores an
 	// invalid prefix), but a zero-value Proxy assembled another way could: restore
@@ -1149,8 +1151,10 @@ type listener struct {
 	log     *slog.Logger
 }
 
-// Close shuts the listeners and removes the lo0 alias, leak-free. It tolerates a
-// partially-open listener (nil sockets) so failed opens clean up correctly.
+// Close shuts the listeners and releases the lo0 alias, which goes away with the
+// last open port of the VIP. Connections already accepted on a TCP listener are
+// not closed; a UDP relay's flows are. It tolerates a partially-open listener
+// (nil sockets) so failed opens clean up correctly.
 func (l *listener) Close() {
 	if l.clusterIP != nil {
 		_ = l.clusterIP.Close()

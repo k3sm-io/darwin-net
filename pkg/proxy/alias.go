@@ -45,6 +45,69 @@ type aliasManager interface {
 	Remove(ctx context.Context, ip netip.Addr) error
 }
 
+// sharedAliases is the aliasManager the Proxy's port workers use: it counts how
+// many open ports hold each VIP, so the alias goes away with the last of them.
+// One lo0 alias serves every port of a Service, while each port has its own
+// worker that ensures and removes it; without the count, closing one port would
+// take the address away from the Service's other ports.
+//
+// Unlike a plain aliasManager it is not idempotent: every successful Ensure is
+// one hold, released by exactly one Remove. A Remove with no hold goes straight
+// to the underlying manager.
+//
+// Locking discipline: each stripe's mu guards its holds and is held across the
+// underlying call, so the last Remove of a VIP cannot land after a concurrent
+// Ensure of it. Only the underlying manager's own lock is taken inside it.
+type sharedAliases struct {
+	mgr     aliasManager
+	stripes [aliasStripes]struct {
+		mu    sync.Mutex
+		holds map[netip.Addr]int
+	}
+}
+
+// aliasStripes is the width of sharedAliases' lock table: VIPs that share a
+// stripe only wait for each other's alias calls.
+const aliasStripes = 32
+
+// newSharedAliases counts holds over mgr.
+func newSharedAliases(mgr aliasManager) *sharedAliases {
+	s := &sharedAliases{mgr: mgr}
+	for i := range s.stripes {
+		s.stripes[i].holds = make(map[netip.Addr]int)
+	}
+	return s
+}
+
+// Ensure ensures the alias and, on success, records one hold on it. It always
+// calls the underlying manager, so an alias removed behind the proxy's back is
+// restored by the next port that opens.
+func (s *sharedAliases) Ensure(ctx context.Context, ip netip.Addr) error {
+	b := ip.As16()
+	st := &s.stripes[b[15]%aliasStripes]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if err := s.mgr.Ensure(ctx, ip); err != nil {
+		return err
+	}
+	st.holds[ip]++
+	return nil
+}
+
+// Remove releases one hold and removes the alias when none is left.
+func (s *sharedAliases) Remove(ctx context.Context, ip netip.Addr) error {
+	b := ip.As16()
+	st := &s.stripes[b[15]%aliasStripes]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.holds[ip] > 1 {
+		st.holds[ip]--
+		return nil
+	}
+	delete(st.holds, ip)
+	return s.mgr.Remove(ctx, ip)
+}
+
 // ErrAliasUnsupported is returned by an aliasManager that cannot operate in the
 // current environment (e.g. the real lo0 manager without root). The proxy server
 // surfaces it so callers fall back to the rootless rehearsal path in tests.
