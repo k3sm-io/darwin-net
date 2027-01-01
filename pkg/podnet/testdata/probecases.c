@@ -22,24 +22,25 @@
  * 127.0.0.1:<port>, where nothing listens unless a case puts something there.
  * The two are told apart by getpeername(): ::1 or ::ffff:127.0.0.1.
  *
- * usage: probecases <tcp|udp> <port> <threads> <rounds> [<own> <address>]
- *   own      a socket this process binds at <address>:<port> first
- *              plain      a listener without SO_REUSEPORT
- *              reuseport  a listener with SO_REUSEPORT; over tcp, one dial is
- *                         made between its bind() and its listen()
- *              frozen     SO_REUSEPORT and bound, never listening (tcp only):
- *                         a probe of the shim stopped between bind and close
- *   address  a v4 or v6 literal; a wildcard is moved by the shim's bind rung
+ * usage: probecases <tcp|udp> <port> <threads> <rounds> <maxfail> <forks> <guard-port> [<own> <address>]
+ *   maxfail     a thread stops once more dials than this failed, so a broken
+ *               shim ends the run instead of waiting out every dial
+ *   forks       children forked one by one while the threads dial. Each dials
+ *               once, reports, and then stays alive until the run is over
+ *   guard-port  the shim's guard port; read only when forks is not 0
+ *   own         a listener this process opens at <address>:<port> first: plain,
+ *               or reuseport (SO_REUSEPORT set)
+ *   address     a v4 or v6 literal; a wildcard is moved by the shim's bind rung
  *
  * It prints READY, waits for end-of-file on stdin, releases its threads from a
  * barrier, and prints one line:
  *
- *   RESULT EARLY=<loop|pod|fail|none> DIALS=<planned> LOOP=<n> POD=<n>
- *          FAILED=<n> ERRNO=<first failure>
+ *   RESULT DIALS=<planned> LOOP=<n> POD=<n> FAILED=<n> ERRNO=<first failure> LEAK=<0|1>
  *
  * A dial counts for LOOP or POD only when it connected, its peer was read, and
  * the listener answered (tcp: it accepted and closed; udp: it echoed a byte).
- * A thread stops at its first failed dial, so a broken shim fails fast.
+ * LEAK=1 means the guard port was still bound when every dial was over but the
+ * children were still alive: a fork copied the guard into one of them.
  */
 
 #include <arpa/inet.h>
@@ -53,6 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define MAX_THREADS 64
@@ -63,6 +65,7 @@ enum { DIAL_FAIL = 0, DIAL_LOOP, DIAL_POD };
 static int g_type;
 static int g_port;
 static int g_rounds;
+static int g_maxfail;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
@@ -198,8 +201,13 @@ static void *dialler(void *arg) {
             break;
         default:
             t->failed++;
-            t->err = err;
-            return NULL;
+            if (t->err == 0) {
+                t->err = err;
+            }
+            if (t->failed > g_maxfail) {
+                return NULL;
+            }
+            break;
         }
     }
     return NULL;
@@ -272,9 +280,53 @@ static int bind_own(const char *addr, int reuseport) {
     return s;
 }
 
+/* fork_children forks n children while the threads dial. Each dials once, writes
+ * its DIAL_* as one byte to results, and then lives until hold is closed. */
+static void fork_children(int n, int results, const int hold[2]) {
+    for (int i = 0; i < n; i++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            die("fork");
+        }
+        if (pid == 0) {
+            close(hold[1]);
+            int err = 0;
+            char got = (char)dial(&err), b;
+            (void)write(results, &got, 1);
+            while (read(hold[0], &b, 1) < 0 && errno == EINTR) {
+            }
+            _exit(0);
+        }
+    }
+}
+
+/* guard_leaked reports whether the guard port stays bound although nothing dials. */
+static int guard_leaked(int port) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_len = sizeof sa;
+    sa.sin_port = htons((unsigned short)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    for (int i = 0; i < WAIT_MS / 10; i++) {
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        if (s < 0) {
+            die("socket");
+        }
+        int rc = bind(s, (struct sockaddr *)&sa, sizeof sa);
+        close(s);
+        if (rc == 0) {
+            return 0;
+        }
+        (void)poll(NULL, 0, 10); /* another test on this host may hold it briefly */
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 5 && argc != 7) {
-        fprintf(stderr, "usage: probecases <tcp|udp> <port> <threads> <rounds> [<own> <address>]\n");
+    if (argc != 8 && argc != 10) {
+        fprintf(stderr, "usage: probecases <tcp|udp> <port> <threads> <rounds> <maxfail> <forks> "
+                        "<guard-port> [<own> <address>]\n");
         return 2;
     }
     if (!shim_loaded()) {
@@ -285,33 +337,28 @@ int main(int argc, char **argv) {
     g_port = atoi(argv[2]);
     int threads = atoi(argv[3]);
     g_rounds = atoi(argv[4]);
-    if (g_port < 1024 || g_port > 65535 || threads < 1 || threads > MAX_THREADS || g_rounds < 1) {
+    g_maxfail = atoi(argv[5]);
+    int forks = atoi(argv[6]), guard_port = atoi(argv[7]);
+    if (g_port < 1024 || g_port > 65535 || threads < 1 || threads > MAX_THREADS || g_rounds < 1 ||
+        g_maxfail < 0 || forks < 0) {
         fprintf(stderr, "probecases: an argument is out of range\n");
         return 2;
     }
 
-    static const char *const names[] = {"fail", "loop", "pod"};
-    const char *early = "none";
     static int own_fd;
-    if (argc == 7) {
-        int plain = strcmp(argv[5], "plain") == 0;
-        int frozen = strcmp(argv[5], "frozen") == 0;
-        own_fd = bind_own(argv[6], !plain);
-        if (!frozen) {
-            if (g_type == SOCK_STREAM) {
-                if (!plain) {
-                    int err = 0;
-                    early = names[dial(&err)];
-                }
-                if (listen(own_fd, 128) != 0) {
-                    die("listen");
-                }
-            }
-            pthread_t srv;
-            if (pthread_create(&srv, NULL, serve, &own_fd) != 0) {
-                die("pthread_create");
-            }
+    if (argc == 10) {
+        own_fd = bind_own(argv[9], strcmp(argv[8], "reuseport") == 0);
+        if (g_type == SOCK_STREAM && listen(own_fd, 128) != 0) {
+            die("listen");
         }
+        pthread_t srv;
+        if (pthread_create(&srv, NULL, serve, &own_fd) != 0) {
+            die("pthread_create");
+        }
+    }
+    int hold[2], results[2];
+    if (pipe(hold) != 0 || pipe(results) != 0) {
+        die("pipe");
     }
 
     pthread_t tids[MAX_THREADS];
@@ -339,6 +386,7 @@ int main(int argc, char **argv) {
     g_go = 1;
     pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
+    fork_children(forks, results[1], hold);
 
     tally_t sum = {0, 0, 0, 0};
     for (int i = 0; i < threads; i++) {
@@ -350,8 +398,24 @@ int main(int argc, char **argv) {
             sum.err = tallies[i].err;
         }
     }
-    printf("RESULT EARLY=%s DIALS=%d LOOP=%d POD=%d FAILED=%d ERRNO=%d\n", early,
-           threads * g_rounds, sum.loop, sum.pod, sum.failed, sum.err);
+    for (int i = 0; i < forks; i++) {
+        struct pollfd p = {.fd = results[0], .events = POLLIN};
+        char got = DIAL_FAIL;
+        /* A child's dial waits for two polls at most. */
+        if (poll(&p, 1, 3 * WAIT_MS) == 1) {
+            (void)read(results[0], &got, 1);
+        }
+        sum.loop += got == DIAL_LOOP;
+        sum.pod += got == DIAL_POD;
+        sum.failed += got == DIAL_FAIL;
+    }
+    int leak = forks > 0 && guard_leaked(guard_port);
+    printf("RESULT DIALS=%d LOOP=%d POD=%d FAILED=%d ERRNO=%d LEAK=%d\n",
+           threads * g_rounds + forks, sum.loop, sum.pod, sum.failed, sum.err, leak);
     fflush(stdout);
+    close(hold[1]); /* lets the children go */
+    for (int i = 0; i < forks; i++) {
+        (void)wait(NULL);
+    }
     return 0;
 }

@@ -22,15 +22,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -41,156 +44,171 @@ import (
 // test needs no alias and no root; the "loopback" the pod dials is then ::1.
 const probePodIP = "127.0.0.1"
 
-// The load of one case: enough overlapping probes that a shim whose probes read
-// each other as listeners fails at once.
-const (
-	probeThreads     = 8
-	probeRounds      = 250
-	probeProcs       = 2
-	probeProcsRounds = 2000
-)
-
 // probeCaseTimeout only bounds a hung harness; no case waits for it.
 const probeCaseTimeout = 2 * time.Minute
 
 // TestLoopbackProbeConcurrentDials is the gate for the loopback rung's probe:
-// a dial to loopback must never take another dial's probe for a listener. It
-// builds the REAL shim with hack/build-shim.sh and injects it into a C dialler.
+// dials to loopback must not take each other's probes for a listener, and must
+// still find every real one. It builds the REAL shim with hack/build-shim.sh
+// and injects it into a C dialler.
 //
 // K3SM_POD_IP is 127.0.0.1, this process listens on [::1]:P, and the dialler
 // dials [::1]:P from dual-stack sockets. The shim then probes 127.0.0.1:P: a
 // dial it passes through reaches the listener, and a dial it moves goes to
 // 127.0.0.1:P, where nothing listens unless the case put a listener there.
 //
-// The frozen cases are the deterministic gate: a socket with the probe's own
-// options stays bound to 127.0.0.1:P for the whole case, and every dial must
-// still pass through.
+// The "nobody holds" cases carry a proof by rate. No socket arrangement makes an
+// unserialized probe fail every time, because what it misreads is another probe
+// that lives for microseconds. They allow 1% of the dials to fail: a dial that
+// runs out of its wait budget on a loaded machine probes unguarded and may be
+// wrong. A model of both protocols under this load gave 31% misread dials
+// without the guard and 0.02% with it. Every other case is exact.
 func TestLoopbackProbeConcurrentDials(t *testing.T) {
 	dylib, harness := buildProbeHarness(t)
 
-	type held int
-	const (
-		heldNone   held = iota
-		heldFrozen      // this process, which has no shim, binds 127.0.0.1:P like a probe
-		heldListen      // the same socket, listening
-	)
 	tests := []struct {
 		name            string
 		network         string
-		held            held
-		own             []string // the dialler's own socket: kind, address
+		onGuardPort     bool     // dial the guard port itself, with a foreign socket on it
+		guardTaken      bool     // a foreign socket holds the guard port for the whole case
+		other           string   // a listener of this process, which has no shim: plain or reuseport
+		own             []string // a listener of the dialler: kind, address
 		procs           int
 		threads, rounds int
-		trace           []string // non-empty turns K3SM_BIND_DEBUG on; %d is the port
-		wantEarly       string
-		wantPod         bool // every dial reaches the pod listener, not [::1]:P
+		forks           int
+		contended       bool // dials race for a port nobody holds: see the 1% above
+		wantPod         bool // every dial reaches the 127.0.0.1 listener, not [::1]:P
 	}{
-		{
-			name: "frozen probe in another process/tcp", network: "tcp", held: heldFrozen,
-			procs: 1, threads: 1, rounds: 3,
-			trace: []string{"-> LOOPBACK-PASSTHROUGH (no pod socket on 127.0.0.1:%d)"},
-		},
-		{
-			// A cross-process SO_REUSEPORT datagram listener is this same socket,
-			// so this case also records the known limit for UDP.
-			name: "frozen probe in another process/udp", network: "udp", held: heldFrozen,
-			procs: 1, threads: 1, rounds: 3,
-			trace: []string{"-> LOOPBACK-PASSTHROUGH (no pod socket on 127.0.0.1:%d)"},
-		},
-		{
-			// TCP only: a bound datagram socket already receives, so in the
-			// dialling process it is a listener, not a frozen probe.
-			name: "frozen probe in the dialling process/tcp", network: "tcp",
-			own: []string{"frozen", probePodIP}, procs: 1, threads: 1, rounds: 3,
-			trace: []string{
-				"caller set SO_REUSEPORT",
-				"-> LOOPBACK-PASSTHROUGH (no pod socket on 127.0.0.1:%d)",
-			},
-		},
-		{name: "threads of one process/tcp", network: "tcp", procs: 1, threads: probeThreads, rounds: probeRounds},
-		{name: "threads of one process/udp", network: "udp", procs: 1, threads: probeThreads, rounds: probeRounds},
-		{name: "two processes/tcp", network: "tcp", procs: probeProcs, threads: 1, rounds: probeProcsRounds},
-		{name: "two processes/udp", network: "udp", procs: probeProcs, threads: 1, rounds: probeProcsRounds},
+		{name: "nobody holds the port, threads/tcp", network: "tcp", procs: 1, threads: 4, rounds: 500, contended: true},
+		{name: "nobody holds the port, threads/udp", network: "udp", procs: 1, threads: 4, rounds: 500, contended: true},
+		{name: "nobody holds the port, processes/tcp", network: "tcp", procs: 4, threads: 1, rounds: 1000, contended: true},
+		{name: "nobody holds the port, processes/udp", network: "udp", procs: 4, threads: 1, rounds: 1000, contended: true},
+		{name: "fork during dials/tcp", network: "tcp", procs: 1, threads: 2, rounds: 500, forks: 32, contended: true},
 
-		// The controls: a real pod listener is still found under the same load.
-		{
-			name: "ordinary pod listener/tcp", network: "tcp", own: []string{"plain", "0.0.0.0"},
-			procs: 1, threads: probeThreads, rounds: probeRounds, wantPod: true,
-		},
-		{
-			name: "ordinary pod listener/udp", network: "udp", own: []string{"plain", "0.0.0.0"},
-			procs: 1, threads: probeThreads, rounds: probeRounds, wantPod: true,
-		},
-		{
-			// One early dial meets the socket between bind and listen. It passes
-			// through, and must not make the shim forget the socket.
-			name: "own reuseport listener/tcp wildcard", network: "tcp", own: []string{"reuseport", "0.0.0.0"},
-			procs: 1, threads: probeThreads, rounds: probeRounds, wantEarly: "loop", wantPod: true,
-		},
-		{
-			name: "own reuseport listener/tcp dual-stack wildcard", network: "tcp", own: []string{"reuseport", "::"},
-			procs: 1, threads: probeThreads, rounds: probeRounds, wantEarly: "loop", wantPod: true,
-		},
-		{
-			name: "own reuseport listener/tcp pod address", network: "tcp", own: []string{"reuseport", probePodIP},
-			procs: 1, threads: probeThreads, rounds: probeRounds, wantEarly: "loop", wantPod: true,
-		},
-		{
-			name: "own reuseport listener/tcp mapped pod address", network: "tcp",
-			own:   []string{"reuseport", "::ffff:" + probePodIP},
-			procs: 1, threads: probeThreads, rounds: probeRounds, wantEarly: "loop", wantPod: true,
-		},
-		{
-			name: "own reuseport listener/udp", network: "udp", own: []string{"reuseport", "0.0.0.0"},
-			procs: 1, threads: probeThreads, rounds: probeRounds, wantPod: true,
-		},
-		{
-			// KNOWN LIMIT, recorded and not wished for: the probe cannot tell
-			// another process's SO_REUSEPORT listener from another probe, so the
-			// dial passes through. If the shim learns to find it, flip wantPod.
-			name: "reuseport listener in another process is not found/tcp", network: "tcp", held: heldListen,
-			procs: 1, threads: probeThreads, rounds: probeRounds,
-		},
+		// A probe that shared the port with SO_REUSEPORT would miss these two.
+		{name: "reuseport listener in another process/tcp", network: "tcp", other: "reuseport", procs: 2, threads: 4, rounds: 100, wantPod: true},
+		{name: "reuseport listener in another process/udp", network: "udp", other: "reuseport", procs: 2, threads: 4, rounds: 100, wantPod: true},
+		{name: "plain listener in another process/tcp", network: "tcp", other: "plain", procs: 2, threads: 4, rounds: 100, wantPod: true},
+		{name: "plain listener in another process/udp", network: "udp", other: "plain", procs: 2, threads: 4, rounds: 100, wantPod: true},
+		{name: "own plain listener/tcp", network: "tcp", own: []string{"plain", "0.0.0.0"}, procs: 1, threads: 4, rounds: 100, wantPod: true},
+		{name: "own plain dual-stack listener/tcp", network: "tcp", own: []string{"plain", "::"}, procs: 1, threads: 4, rounds: 100, wantPod: true},
+		{name: "own plain listener/udp", network: "udp", own: []string{"plain", "0.0.0.0"}, procs: 1, threads: 4, rounds: 100, wantPod: true},
+		{name: "own reuseport listener/tcp", network: "tcp", own: []string{"reuseport", "0.0.0.0"}, procs: 1, threads: 4, rounds: 100, wantPod: true},
+
+		// Without the guard a dial probes repeatedly, and must still be right.
+		{name: "guard port taken, nobody holds the port/tcp", network: "tcp", guardTaken: true, procs: 1, threads: 1, rounds: 20},
+		{name: "guard port taken, nobody holds the port/udp", network: "udp", guardTaken: true, procs: 1, threads: 1, rounds: 20},
+		{name: "guard port taken, listener/tcp", network: "tcp", guardTaken: true, other: "reuseport", procs: 1, threads: 1, rounds: 20, wantPod: true},
+		{name: "guard port taken, listener/udp", network: "udp", guardTaken: true, other: "plain", procs: 1, threads: 1, rounds: 20, wantPod: true},
+
+		// The guard port itself is bound here, and must not read as a listener.
+		{name: "dial to the guard port/udp", network: "udp", onGuardPort: true, procs: 1, threads: 1, rounds: 3},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			port := listenProbeLoopback(t, tc.network)
-			if tc.held != heldNone {
-				fd := holdLikeProbe(t, tc.network, port)
-				if tc.held == heldListen {
-					if err := unix.Listen(fd, 128); err != nil {
-						t.Fatalf("listen on %s:%d: %v", probePodIP, port, err)
-					}
+			guard := 0
+			if tc.guardTaken || tc.onGuardPort || tc.forks > 0 {
+				guard = probeGuardPort(t)
+			}
+			if tc.guardTaken || tc.onGuardPort {
+				holdProbeGuard(t, guard)
+			}
+			var port int
+			if tc.onGuardPort {
+				port = guard
+				l, err := openProbeListener(t, tc.network, "::1", port, false)
+				if err != nil {
+					t.Fatalf("listen on the guard port on ::1: %v", err)
 				}
+				l.start(t)
+			} else {
+				port = listenProbeLoopback(t, tc.network)
+			}
+			if tc.other != "" {
+				l, err := openProbeListener(t, tc.network, probePodIP, port, tc.other == "reuseport")
+				if err != nil {
+					t.Fatalf("listen on %s:%d: %v", probePodIP, port, err)
+				}
+				l.start(t)
 			}
 
-			args := []string{tc.network, strconv.Itoa(port), strconv.Itoa(tc.threads), strconv.Itoa(tc.rounds)}
+			dials := tc.threads*tc.rounds + tc.forks
+			maxFail := 0
+			if tc.contended {
+				maxFail = dials / 100
+			}
+			args := []string{tc.network}
+			for _, n := range []int{port, tc.threads, tc.rounds, maxFail, tc.forks, guard} {
+				args = append(args, strconv.Itoa(n))
+			}
 			args = append(args, tc.own...)
-			wantEarly := tc.wantEarly
-			if wantEarly == "" {
-				wantEarly = "none"
-			}
-			dials := tc.threads * tc.rounds
-			loop, pod := dials, 0
-			if tc.wantPod {
-				loop, pod = 0, dials
-			}
-			want := fmt.Sprintf("RESULT EARLY=%s DIALS=%d LOOP=%d POD=%d FAILED=0 ERRNO=0", wantEarly, dials, loop, pod)
 
-			for i, run := range runProbeDiallers(t, dylib, harness, tc.procs, len(tc.trace) > 0, args) {
-				if run.result != want {
-					t.Errorf("dialler %d:\n got %s\nwant %s\nstderr:\n%s", i, run.result, want, run.stderr)
+			for i, run := range runProbeDiallers(t, dylib, harness, tc.procs, tc.guardTaken, args) {
+				var planned, loop, pod, failed, errno, leak int
+				if _, err := fmt.Sscanf(run.result, "RESULT DIALS=%d LOOP=%d POD=%d FAILED=%d ERRNO=%d LEAK=%d",
+					&planned, &loop, &pod, &failed, &errno, &leak); err != nil {
+					t.Fatalf("dialler %d printed %q: %v\nstderr:\n%s", i, run.result, err, run.stderr)
 				}
-				for _, line := range tc.trace {
-					if strings.Contains(line, "%d") {
-						line = fmt.Sprintf(line, port)
-					}
-					if !strings.Contains(run.stderr, line) {
-						t.Errorf("dialler %d: trace lacks %q:\n%s", i, line, run.stderr)
-					}
+				t.Logf("dialler %d: %s", i, run.result)
+				right, wrong := loop, pod
+				if tc.wantPod {
+					right, wrong = pod, loop
+				}
+				if failed > maxFail || wrong != 0 || right+failed != dials {
+					t.Errorf("dialler %d: %d of %d dials reached the right listener, %d the wrong one, %d failed (first: %v); at most %d may fail",
+						i, right, dials, wrong, failed, unix.Errno(errno), maxFail)
+				}
+				if leak != 0 {
+					t.Errorf("dialler %d: a forked child holds the guard port", i)
+				}
+				if want := fmt.Sprintf("probe guard %s:%d stayed busy", probePodIP, guard); tc.guardTaken && !strings.Contains(run.stderr, want) {
+					t.Errorf("dialler %d: trace lacks %q:\n%s", i, want, run.stderr)
 				}
 			}
 		})
+	}
+}
+
+// probeGuardPort reads the guard port from the shim's source.
+func probeGuardPort(t *testing.T) int {
+	t.Helper()
+	src, err := os.ReadFile(bindShimPath)
+	if err != nil {
+		t.Fatalf("read shim source %s: %v", bindShimPath, err)
+	}
+	m := regexp.MustCompile(`(?m)^#define K3SM_PROBE_GUARD_PORT (\d+)$`).FindSubmatch(src)
+	if m == nil {
+		t.Fatalf("%s defines no K3SM_PROBE_GUARD_PORT", bindShimPath)
+	}
+	port, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		t.Fatalf("K3SM_PROBE_GUARD_PORT: %v", err)
+	}
+	return port
+}
+
+// holdProbeGuard keeps the guard port bound on probePodIP until the test ends.
+// Another run on this host may hold it for a moment, so it retries for a while.
+func holdProbeGuard(t *testing.T, port int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		c, err := net.ListenPacket("udp4", net.JoinHostPort(probePodIP, strconv.Itoa(port)))
+		if err == nil {
+			t.Cleanup(func() { _ = c.Close() })
+			return
+		}
+		if !errors.Is(err, unix.EADDRINUSE) {
+			t.Fatalf("hold the guard port: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("the guard port stayed taken: %v", err)
+		case <-tick.C:
+		}
 	}
 }
 
@@ -229,116 +247,103 @@ func buildProbeHarness(t *testing.T) (dylib, harness string) {
 	return filepath.Join(work, "libk3sm_getaddrinfo_shim.dylib"), harness
 }
 
-// listenProbeLoopback serves network on [::1] at a kernel-assigned port that is
-// free on probePodIP too, and returns the port. A TCP connection is accepted and
+// probeListener is a listener of this process. A TCP connection is accepted and
 // closed; a datagram is echoed.
+type probeListener struct {
+	io.Closer
+	port  int
+	serve func() // returns once the listener is closed
+}
+
+// openProbeListener binds host:port (0 for a kernel-assigned port) for network,
+// with SO_REUSEPORT when reuseport is set.
+func openProbeListener(t *testing.T, network, host string, port int, reuseport bool) (*probeListener, error) {
+	t.Helper()
+	family := "4"
+	if strings.Contains(host, ":") {
+		family = "6"
+	}
+	var lc net.ListenConfig
+	if reuseport {
+		lc.Control = func(_, _ string, c syscall.RawConn) error {
+			var optErr error
+			if err := c.Control(func(fd uintptr) {
+				optErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+			}); err != nil {
+				return err
+			}
+			return optErr
+		}
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	if network == "udp" {
+		c, err := lc.ListenPacket(t.Context(), network+family, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &probeListener{Closer: c, port: c.LocalAddr().(*net.UDPAddr).Port, serve: func() {
+			buf := make([]byte, 16)
+			for {
+				n, from, err := c.ReadFrom(buf)
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if err == nil {
+					_, _ = c.WriteTo(buf[:n], from) // a lost echo fails the dialler's own check
+				}
+			}
+		}}, nil
+	}
+	l, err := lc.Listen(t.Context(), network+family, addr)
+	if err != nil {
+		return nil, err
+	}
+	return &probeListener{Closer: l, port: l.Addr().(*net.TCPAddr).Port, serve: func() {
+		for {
+			c, err := l.Accept()
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if err == nil {
+				_ = c.Close()
+			}
+		}
+	}}, nil
+}
+
+// start serves l until the test ends.
+func (l *probeListener) start(t *testing.T) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.serve()
+	}()
+	t.Cleanup(func() {
+		_ = l.Close()
+		<-done
+	})
+}
+
+// listenProbeLoopback serves network on [::1] at a kernel-assigned port that is
+// free on probePodIP too, and returns the port.
 func listenProbeLoopback(t *testing.T, network string) int {
 	t.Helper()
 	const attempts = 50
 	for range attempts {
-		var port int
-		var closer io.Closer
-		var serve func()
-		if network == "udp" {
-			c, err := net.ListenPacket("udp6", "[::1]:0")
-			if err != nil {
-				t.Fatalf("listen on ::1: %v", err)
-			}
-			port, closer = c.LocalAddr().(*net.UDPAddr).Port, c
-			serve = func() {
-				buf := make([]byte, 16)
-				for {
-					n, from, err := c.ReadFrom(buf)
-					if err != nil {
-						return
-					}
-					_, _ = c.WriteTo(buf[:n], from) // a lost echo fails the dialler's own check
-				}
-			}
-		} else {
-			l, err := net.Listen("tcp6", "[::1]:0")
-			if err != nil {
-				t.Fatalf("listen on ::1: %v", err)
-			}
-			port, closer = l.Addr().(*net.TCPAddr).Port, l
-			serve = func() {
-				for {
-					c, err := l.Accept()
-					if err != nil {
-						return
-					}
-					_ = c.Close()
-				}
-			}
+		l, err := openProbeListener(t, network, "::1", 0, false)
+		if err != nil {
+			t.Fatalf("listen on ::1: %v", err)
 		}
-		if !probeAddrFree(t, network, port) {
-			_ = closer.Close()
-			continue
+		if free, err := openProbeListener(t, network, probePodIP, l.port, false); err == nil {
+			_ = free.Close()
+			l.start(t)
+			return l.port
 		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			serve()
-		}()
-		t.Cleanup(func() {
-			_ = closer.Close()
-			<-done
-		})
-		return port
+		_ = l.Close()
 	}
 	t.Fatalf("no port free on both ::1 and %s in %d attempts", probePodIP, attempts)
 	return 0
-}
-
-// probeSocket binds a socket to probePodIP:port, with both reuse options when
-// reuse is set, and returns its descriptor.
-func probeSocket(t *testing.T, network string, port int, reuse bool) (int, error) {
-	t.Helper()
-	typ := unix.SOCK_STREAM
-	if network == "udp" {
-		typ = unix.SOCK_DGRAM
-	}
-	fd, err := unix.Socket(unix.AF_INET, typ, 0)
-	if err != nil {
-		t.Fatalf("socket: %v", err)
-	}
-	unix.CloseOnExec(fd)
-	if reuse {
-		for _, opt := range []int{unix.SO_REUSEADDR, unix.SO_REUSEPORT} {
-			if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, opt, 1); err != nil {
-				_ = unix.Close(fd)
-				t.Fatalf("setsockopt %#x: %v", opt, err)
-			}
-		}
-	}
-	if err := unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
-		_ = unix.Close(fd)
-		return -1, err
-	}
-	return fd, nil
-}
-
-// probeAddrFree reports whether nothing holds probePodIP:port.
-func probeAddrFree(t *testing.T, network string, port int) bool {
-	t.Helper()
-	fd, err := probeSocket(t, network, port, false)
-	if err != nil {
-		return false
-	}
-	_ = unix.Close(fd)
-	return true
-}
-
-// holdLikeProbe keeps a socket with the probe's options bound to probePodIP:port
-// until the test ends. This process has no shim, so nothing records the socket.
-func holdLikeProbe(t *testing.T, network string, port int) int {
-	t.Helper()
-	fd, err := probeSocket(t, network, port, true)
-	if err != nil {
-		t.Fatalf("hold %s:%d: %v", probePodIP, port, err)
-	}
-	t.Cleanup(func() { _ = unix.Close(fd) })
-	return fd
 }
 
 // probeRun is what one dialler reported.

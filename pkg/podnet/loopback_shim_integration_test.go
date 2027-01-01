@@ -28,8 +28,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
 
 // The loopback gate's pod address: a lo0 /32 alias in RFC 5737 TEST-NET-3, so it
@@ -101,8 +99,6 @@ func TestShimLoopbackConnectReachesOwnPodListener(t *testing.T) {
 	}
 	hostPort := hostListen()
 	sharedPort := hostListen()
-	frozenPort := hostListen()
-	holdFrozenProbe(t, alias, frozenPort)
 	absent, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("pick an absent port: %v", err)
@@ -111,7 +107,7 @@ func TestShimLoopbackConnectReachesOwnPodListener(t *testing.T) {
 	_ = absent.Close()
 
 	cmd := exec.Command(harness, strconv.Itoa(lbTestBasePort), strconv.Itoa(hostPort),
-		strconv.Itoa(sharedPort), strconv.Itoa(absentPort), strconv.Itoa(frozenPort))
+		strconv.Itoa(sharedPort), strconv.Itoa(absentPort))
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "DYLD_INSERT_LIBRARIES=" + dylib, "K3SM_BIND_DEBUG=1",
 		"K3SM_POD_IP=" + lbTestPodIP, "K3SM_CLUSTER_CIDRS=" + lbTestCluster}
 	var stdout, stderr bytes.Buffer
@@ -154,7 +150,6 @@ func TestShimLoopbackConnectReachesOwnPodListener(t *testing.T) {
 		{"own_udp_sendto", "pod", "sendto fd="},
 		{"own_explicit_loopback", "pod", "dst 127.0.0.1:" + strconv.Itoa(lbTestBasePort+3) + " -> LOOPBACK-PASSTHROUGH"},
 		{"host_loopback", "host", "dst 127.0.0.1:" + strconv.Itoa(hostPort) + " -> LOOPBACK-PASSTHROUGH"},
-		{"frozen_probe", "host", "dst 127.0.0.1:" + strconv.Itoa(frozenPort) + " -> LOOPBACK-PASSTHROUGH"},
 		{"shared_port_pod_wins", "pod", "dst 127.0.0.1:" + strconv.Itoa(sharedPort) + " -> LOOPBACK-OWN"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,25 +174,4 @@ func TestShimLoopbackConnectReachesOwnPodListener(t *testing.T) {
 			t.Errorf("trace lacks %q:\n%s", want, trace)
 		}
 	})
-}
-
-// holdFrozenProbe keeps a socket bound to ip:port until the test ends, with the
-// options the shim's own probe sets and no listen: what another dial's probe
-// looks like between its bind and its close.
-func holdFrozenProbe(t *testing.T, ip netip.Addr, port int) {
-	t.Helper()
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
-	if err != nil {
-		t.Fatalf("frozen probe socket: %v", err)
-	}
-	t.Cleanup(func() { _ = unix.Close(fd) })
-	unix.CloseOnExec(fd)
-	for _, opt := range []int{unix.SO_REUSEADDR, unix.SO_REUSEPORT} {
-		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, opt, 1); err != nil {
-			t.Fatalf("frozen probe setsockopt %#x: %v", opt, err)
-		}
-	}
-	if err := unix.Bind(fd, &unix.SockaddrInet4{Port: port, Addr: ip.As4()}); err != nil {
-		t.Fatalf("frozen probe bind %s:%d: %v", ip, port, err)
-	}
 }

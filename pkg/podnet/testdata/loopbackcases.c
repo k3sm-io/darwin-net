@@ -27,16 +27,12 @@
  * "host" when the host-side listener the Go test runs answered (it writes the
  * byte 'H' on accept), and "none" otherwise.
  *
- * usage: loopbackcases <base-port> <host-port> <shared-port> <absent-port> [<frozen-port> | <denied-port> <wild-port>]
+ * usage: loopbackcases <base-port> <host-port> <shared-port> <absent-port> [<denied-port> <wild-port>]
  *   base-port..base-port+3  ports this harness listens on
  *   host-port               a 127.0.0.1 listener the test runs outside the pod
  *   shared-port             the test listens on 127.0.0.1:<shared-port> and
  *                           this harness on the wildcard, so both own the port
  *   absent-port             nothing listens there anywhere
- *   frozen-port             the test listens on 127.0.0.1:<frozen-port> and keeps
- *                           a socket with the shim probe's options bound, never
- *                           listening, to $K3SM_POD_IP:<frozen-port>; the dial
- *                           must still reach the 127.0.0.1 listener
  *   denied-port             (rig leg) a port the pod profile denies; dialled
  *                           through loopback and at $K3SM_POD_IP, both must be
  *                           EPERM. 0 skips both cases.
@@ -159,9 +155,9 @@ static void dial6(const char *name, const char *dst, int port, int listener) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5 && argc != 6 && argc != 7) {
+    if (argc != 5 && argc != 7) {
         fprintf(stderr, "usage: loopbackcases <base-port> <host-port> <shared-port> <absent-port> "
-                        "[<frozen-port> | <denied-port> <wild-port>]\n");
+                        "[<denied-port> <wild-port>]\n");
         return 2;
     }
     int base = atoi(argv[1]), host = atoi(argv[2]), shared = atoi(argv[3]), absent = atoi(argv[4]);
@@ -200,9 +196,6 @@ int main(int argc, char **argv) {
     dial4("host_loopback", SOCK_STREAM, "127.0.0.1", host, -1);
     dial4("shared_port_pod_wins", SOCK_STREAM, "127.0.0.1", shared, lshared);
     dial4("absent", SOCK_STREAM, "127.0.0.1", absent, -1);
-    if (argc == 6) {
-        dial4("frozen_probe", SOCK_STREAM, "127.0.0.1", atoi(argv[5]), -1);
-    }
     if (denied > 0) {
         const char *podip = getenv("K3SM_POD_IP");
         dial4("denied_loopback", SOCK_STREAM, "127.0.0.1", denied, -1);
