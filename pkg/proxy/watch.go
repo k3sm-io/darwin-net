@@ -52,8 +52,9 @@ import (
 // is not re-derived by the informers themselves. The anti-entropy pass
 // (WithAntiEntropyInterval) is the backstop: it compares an uncached LIST against
 // the store, repairs a diverging Service from the live objects, and replaces the
-// informers so the store converges. A pass that finds the two in agreement also
-// removes routing-table keys no Service in the store explains (dropUnexplained).
+// informers so the store converges. A pass that finds both serving the same ports
+// with the same Ready backends also removes the routing-table keys that neither
+// explains (dropUnexplained).
 type Watcher struct {
 	proxy  *Proxy
 	client kubernetes.Interface
@@ -378,9 +379,7 @@ func (w *Watcher) onServiceUpdate(oldObj, obj any) {
 	}
 	w.warnExternalLocal(svc)
 	old, _ := oldObj.(*corev1.Service) // nil has no ports to tear down
-	served := servedKeys(svc)
-	stale := slices.DeleteFunc(servedKeys(old), func(k PortKey) bool { return slices.Contains(served, k) })
-	w.replacePorts(svc, stale)
+	w.replacePorts(svc, lostKeys(old, svc))
 }
 
 // replacePorts tears down the stale keys and delivers svc's current ports, as one
@@ -430,6 +429,12 @@ func servedKeys(svc *corev1.Service) []PortKey {
 		keys = append(keys, PortKey{ClusterIP: vip.ClusterIP, Port: p.Port, Protocol: defaultProto(p.Protocol)})
 	}
 	return keys
+}
+
+// lostKeys returns the keys old is served on and cur is not. Either may be nil.
+func lostKeys(old, cur *corev1.Service) []PortKey {
+	served := servedKeys(cur)
+	return slices.DeleteFunc(servedKeys(old), func(k PortKey) bool { return slices.Contains(served, k) })
 }
 
 // warnExternalLocal emits a once-per-episode Warn when svc requests
@@ -520,12 +525,15 @@ func (w *Watcher) dropKeys(key string, keys []PortKey) {
 	w.reclaim(keys)
 }
 
-// dropUnexplained tears down every routing-table key whose owning Service, as the
-// informer store holds it now, is gone or not served on that key. The event
-// handlers remove such keys as they arise; this is the backstop for an event that
-// never came, run by an anti-entropy pass that found the store in agreement with
-// the API. Keys installed without a Service name are not the Watcher's and stay.
-func (w *Watcher) dropUnexplained() {
+// dropUnexplained tears down every routing-table key that its owning Service is
+// not served on, either in live (the pass's own API read) or in the informer store
+// as it is now. Either one is enough to keep the key: live covers a Service the
+// store lacks, and the store one that is newer than live. The event handlers remove
+// such keys as they arise; this is the backstop for one they missed, run by an
+// anti-entropy pass that found both views serving the same ports with the same
+// Ready backends. Keys installed without a Service name are not the Watcher's and
+// stay.
+func (w *Watcher) dropUnexplained(live serviceView) {
 	if w.proxy == nil {
 		return
 	}
@@ -534,7 +542,7 @@ func (w *Watcher) dropUnexplained() {
 			continue
 		}
 		key, owner := st.Key(), st.Namespace+"/"+st.Name
-		if slices.Contains(servedKeys(w.storedService(owner)), key) {
+		if slices.Contains(servedKeys(live.svcs[owner]), key) || slices.Contains(servedKeys(w.storedService(owner)), key) {
 			continue
 		}
 		w.log.Warn("removing a routed Service port that no Service has", "service", owner, "vip", key.String(), "backends", len(st.Backends))

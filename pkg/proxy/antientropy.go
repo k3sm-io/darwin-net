@@ -192,7 +192,10 @@ func (w *Watcher) backendSets(key string, v serviceView) map[PortKey]BackendSet 
 }
 
 // divergences compares live against store per Service and returns the diverging
-// Services' differences, keyed by "namespace/name".
+// Services' differences, keyed by "namespace/name". It compares each Service's
+// served ports and, per port, the Ready backend set. DiffBackendSets alone takes
+// a port missing from one view for one with no Ready backend, so a port only one
+// view has is added here, with nothing missing or extra, when its set is empty.
 func (w *Watcher) divergences(live, store serviceView) map[string][]Divergence {
 	keys := make(map[string]struct{}, len(live.svcs)+len(store.svcs))
 	for k := range live.svcs {
@@ -203,8 +206,24 @@ func (w *Watcher) divergences(live, store serviceView) map[string][]Divergence {
 	}
 	out := make(map[string][]Divergence)
 	for k := range keys {
-		if d := DiffBackendSets(w.backendSets(k, live), w.backendSets(k, store)); len(d) > 0 {
+		want, have := w.backendSets(k, live), w.backendSets(k, store)
+		d := DiffBackendSets(want, have)
+		d = append(d, emptyPortsOnlyIn(want, have)...)
+		d = append(d, emptyPortsOnlyIn(have, want)...)
+		if len(d) > 0 {
 			out[k] = d
+		}
+	}
+	return out
+}
+
+// emptyPortsOnlyIn returns a Divergence with empty sets for each key of a that b
+// lacks and that has no backend in a; one with backends is already in the diff.
+func emptyPortsOnlyIn(a, b map[PortKey]BackendSet) []Divergence {
+	var out []Divergence
+	for key, set := range a {
+		if _, ok := b[key]; !ok && len(set) == 0 {
+			out = append(out, Divergence{Key: key})
 		}
 	}
 	return out
@@ -229,9 +248,11 @@ func (w *Watcher) runAntiEntropy(ctx context.Context) {
 // (a Warn once per key per episode, Debug while it persists), repairs each
 // diverging Service from the live objects unless the circuit breaker holds, and
 // replaces the informers (at most once per divergence episode, with a backoff)
-// so the store itself converges. Without a divergence it compares the routing
-// table's keys with the store instead (dropUnexplained); while there is one, the
-// table may rightly hold live ports the store lacks. It reports whether a
+// so the store itself converges. Without a divergence, that is when both views
+// serve the same ports with the same Ready backends, it checks the routing
+// table's keys against them instead (dropUnexplained); while there is one, the
+// table may rightly hold live ports the store lacks. Nothing else of a Service is
+// compared (its nodePorts, traffic policy or affinity). It reports whether a
 // divergence was found.
 func (w *Watcher) antiEntropyPass(ctx context.Context) bool {
 	live, err := w.listLive(ctx)
@@ -257,7 +278,7 @@ func (w *Watcher) antiEntropyPass(ctx context.Context) bool {
 	w.settleRepaired(divs)
 	w.endKeyEpisodes(divs)
 	if len(divs) == 0 {
-		w.dropUnexplained()
+		w.dropUnexplained(live)
 		w.endEpisode()
 		return false
 	}
@@ -457,8 +478,8 @@ func (w *Watcher) endEpisode() {
 // Service from it. The new set's handlers stay silent until it has synced and is
 // swapped in; the old set keeps serving events until then, and is stopped right
 // after. The swap holds swapMu exclusively, so no handler of the old set is
-// delivering across it. A Service the old store held but the new one does not (a
-// lost delete) has its ports deleted. It reports whether the swap happened.
+// delivering across it. A port the old store held but the new one does not (a lost
+// Service delete or update) is torn down. It reports whether the swap happened.
 func (w *Watcher) relist(ctx context.Context) bool {
 	old := w.informers()
 	next := newInformerSet(w.client)
@@ -487,9 +508,7 @@ func (w *Watcher) relist(ctx context.Context) bool {
 
 	fresh := storeView(next)
 	for key, svc := range storeView(old).svcs {
-		if _, ok := fresh.svcs[key]; !ok {
-			w.deleteServicePorts(svc)
-		}
+		w.dropKeys(key, lostKeys(svc, fresh.svcs[key]))
 	}
 	if w.applyStore(ctx, next) {
 		w.setSynced(true)

@@ -261,3 +261,151 @@ func TestAntiEntropyRemovesUnexplainedKeys(t *testing.T) {
 		})
 	}
 }
+
+// portWorkerOf returns the live worker for key, or nil. A port that was torn down
+// and opened again has another one.
+func portWorkerOf(p *Proxy, key PortKey) *portWorker {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.workers[key]
+}
+
+// TestAntiEntropyComparesPortsWithoutBackends pins that a pass notices a served
+// port only one view has even when it has no Ready backend: a stale one is torn
+// down, and the route of a live Service the store lacks is left alone.
+func TestAntiEntropyComparesPortsWithoutBackends(t *testing.T) {
+	t.Parallel()
+	tcpKey := func(port int32) PortKey {
+		return PortKey{ClusterIP: orderVIP, Port: port, Protocol: netv1.ProtocolTCP}
+	}
+	tests := []struct {
+		name string
+		// stored is what the store and the routing table hold.
+		stored *corev1.Service
+		// lost takes the Service out of the store, but not out of the table.
+		lost bool
+		gone []int32
+	}{
+		{name: "the store still lists a removed port", stored: staleService(svcPort("http", 80), svcPort("old", 81)), gone: []int32{81}},
+		{name: "the store lacks a live Service", stored: staleService(svcPort("http", 80)), lost: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			current := staleService(svcPort("http", 80))
+			w, _ := seededWatcher(t, fake.NewSimpleClientset(current.DeepCopy()), fixedLister{svcs: []corev1.Service{*current}}, &captureHandler{}, tt.stored)
+			if err := w.proxy.barrier(ctx); err != nil {
+				t.Fatalf("barrier: %v", err)
+			}
+			if tt.lost {
+				if err := w.informers().svcs.GetStore().Delete(tt.stored); err != nil {
+					t.Fatalf("drop the Service from the store: %v", err)
+				}
+			}
+			kept := portWorkerOf(w.proxy, tcpKey(80))
+			if kept == nil {
+				t.Fatal("port 80 has no worker; the fixture is wrong")
+			}
+
+			if !w.antiEntropyPass(ctx) {
+				t.Error("a port only one view has was not reported as a divergence")
+			}
+			if err := w.proxy.barrier(ctx); err != nil {
+				t.Fatalf("barrier: %v", err)
+			}
+			for _, port := range tt.gone {
+				waitNoWorker(t, w.proxy, tcpKey(port))
+			}
+			if portWorkerOf(w.proxy, tcpKey(80)) != kept {
+				t.Error("the live Service's port 80 was torn down")
+			}
+			if w.antiEntropyPass(ctx) {
+				t.Error("the relisted store still diverges")
+			}
+			if portWorkerOf(w.proxy, tcpKey(80)) != kept {
+				t.Error("the live Service's port 80 was torn down by the following pass")
+			}
+		})
+	}
+}
+
+// TestRelistDropsPortsTheNewStoreLacks pins that replacing the informers settles
+// an update the old set never saw: a port of a Service both stores hold goes when
+// only the old one has it.
+func TestRelistDropsPortsTheNewStoreLacks(t *testing.T) {
+	t.Parallel()
+	stored := staleService(svcPort("http", 80), svcPort("old", 81))
+	w, _ := seededWatcher(t, fake.NewSimpleClientset(staleService(svcPort("http", 80))), fixedLister{}, &captureHandler{}, stored)
+	if !w.relist(context.Background()) {
+		t.Fatal("relist did not swap")
+	}
+	waitNoWorker(t, w.proxy, PortKey{ClusterIP: orderVIP, Port: 81, Protocol: netv1.ProtocolTCP})
+	if portWorkerOf(w.proxy, PortKey{ClusterIP: orderVIP, Port: 80, Protocol: netv1.ProtocolTCP}) == nil {
+		t.Error("the port both stores hold was torn down")
+	}
+}
+
+// TestClusterIPMovesBetweenServices drives the Service handlers over a ClusterIP
+// that one Service gives up and another takes, in both event orders: the address
+// ends with its new owner's backends either way.
+func TestClusterIPMovesBetweenServices(t *testing.T) {
+	t.Parallel()
+	vipKey := PortKey{ClusterIP: orderVIP, Port: orderPort, Protocol: netv1.ProtocolTCP}
+	tests := []struct {
+		name string
+		// deleted deletes the old owner; otherwise it moves to another ClusterIP.
+		deleted bool
+		// takerFirst delivers the new owner's event before the old owner's, as an
+		// informer that re-lists after a gap can.
+		takerFirst bool
+	}{
+		{name: "old owner moved, then taken"},
+		{name: "taken, then old owner moved", takerFirst: true},
+		{name: "old owner deleted, then taken", deleted: true},
+		{name: "taken, then old owner deleted", deleted: true, takerFirst: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			web := orderService(orderVIP, orderPort)
+			apiSlice := orderSlice("10.42.0.6", 8080)
+			apiSlice.Name = "api-abc"
+			apiSlice.Labels = map[string]string{discoveryv1.LabelServiceName: "api"}
+			w, tbl := seededWatcher(t, fake.NewSimpleClientset(), fixedLister{}, &captureHandler{}, web, orderSlice("10.42.0.5", 8080), apiSlice)
+			waitBackends(t, tbl, vipKey, 1)
+
+			// The store holds the outcome before either handler runs.
+			api := orderService(orderVIP, orderPort)
+			api.Name = "api"
+			moved := orderService("10.43.0.52", orderPort)
+			store := w.informers().svcs.GetStore()
+			if err := store.Add(api); err != nil {
+				t.Fatalf("store api: %v", err)
+			}
+			release := func() { w.onServiceUpdate(web, moved) }
+			err := store.Update(moved)
+			if tt.deleted {
+				release = func() { w.onServiceDelete(web) }
+				err = store.Delete(web)
+			}
+			if err != nil {
+				t.Fatalf("change web in the store: %v", err)
+			}
+
+			if tt.takerFirst {
+				w.onService(api)
+				release()
+			} else {
+				release()
+				w.onService(api)
+			}
+			if err := w.proxy.barrier(context.Background()); err != nil {
+				t.Fatalf("barrier: %v", err)
+			}
+			if got := tbl.Backends(vipKey); len(got) != 1 || got[0].Addr().String() != "10.42.0.6:8080" {
+				t.Errorf("%s routes to %v, want its new owner's backend 10.42.0.6:8080", vipKey, got)
+			}
+		})
+	}
+}
