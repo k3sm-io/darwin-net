@@ -77,14 +77,20 @@ type Watcher struct {
 	confirmDelay time.Duration
 
 	// episodeRelisted, nextRelist and relistBackoff throttle relist to at most once
-	// per divergence episode (a run of consecutive diverging passes), and no sooner
-	// than relistBackoff after the previous relist; one that failed counts for
-	// neither. They are touched only by the anti-entropy goroutine, so they need no
-	// lock. relists counts completed relists (diagnostics and tests).
-	episodeRelisted bool
-	nextRelist      time.Time
-	relistBackoff   time.Duration
-	relists         atomic.Int64
+	// per divergence episode (a run of consecutive passes that find the store
+	// diverging), and no sooner than relistBackoff after the previous relist; one
+	// that failed counts for neither, and nextRelistRetry and relistRetryDelay hold
+	// off the next attempt instead. They are touched only by the anti-entropy
+	// goroutine, so they need no lock. now is the clock they are read against; it is
+	// set at construction (tests replace it). relists counts completed relists
+	// (diagnostics and tests).
+	episodeRelisted  bool
+	nextRelist       time.Time
+	relistBackoff    time.Duration
+	nextRelistRetry  time.Time
+	relistRetryDelay time.Duration
+	now              func() time.Time
+	relists          atomic.Int64
 
 	// divWarned holds the keys whose divergence Warn has fired in their current
 	// episode (a key leaves it on the first pass where it no longer diverges);
@@ -242,6 +248,8 @@ func NewWatcher(client kubernetes.Interface, proxy *Proxy, log *slog.Logger, opt
 		lister:           clientLister{client: client},
 		confirmDelay:     antiEntropyConfirmDelay,
 		relistBackoff:    relistBackoffInitial,
+		relistRetryDelay: relistRetryInitial,
+		now:              time.Now,
 		divWarned:        make(map[PortKey]bool),
 		repairedFromLive: make(map[string]bool),
 	}
@@ -394,21 +402,22 @@ func (w *Watcher) replacePorts(svc *corev1.Service, stale []PortKey) {
 		}
 		w.applyService(svc, w.slicesForService(svc.Namespace, svc.Name))
 	}()
-	w.reclaim(stale)
+	w.reclaim(stale, nil)
 }
 
 // reclaim reconciles every stored Service that is served on one of the keys just
 // torn down. A ClusterIP released by one Service can already belong to another,
 // and after an informer re-list the new owner's event may have been handled before
 // the old owner's: the teardown then closed the new owner's port. It is called
-// with no stripe held, because the new owner has its own.
-func (w *Watcher) reclaim(torn []PortKey) {
+// with no stripe held, because the new owner has its own. A Service skip reports
+// true for is left out; a nil skip leaves out none.
+func (w *Watcher) reclaim(torn []PortKey, skip func(*corev1.Service) bool) {
 	if len(torn) == 0 {
 		return
 	}
 	for _, item := range w.informers().svcs.GetStore().List() {
 		svc, ok := item.(*corev1.Service)
-		if !ok {
+		if !ok || (skip != nil && skip(svc)) {
 			continue
 		}
 		if slices.ContainsFunc(servedKeys(svc), func(k PortKey) bool { return slices.Contains(torn, k) }) {
@@ -522,7 +531,7 @@ func (w *Watcher) dropKeys(key string, keys []PortKey) {
 			w.proxy.ReconcileDelete(k)
 		}
 	}()
-	w.reclaim(keys)
+	w.reclaim(keys, nil)
 }
 
 // dropUnexplained tears down every routing-table key that its owning Service is
