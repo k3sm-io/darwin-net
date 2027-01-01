@@ -394,21 +394,22 @@ func (w *Watcher) replacePorts(svc *corev1.Service, stale []PortKey) {
 		}
 		w.applyService(svc, w.slicesForService(svc.Namespace, svc.Name))
 	}()
-	w.reclaim(stale)
+	w.reclaim(stale, nil)
 }
 
 // reclaim reconciles every stored Service that is served on one of the keys just
 // torn down. A ClusterIP released by one Service can already belong to another,
 // and after an informer re-list the new owner's event may have been handled before
 // the old owner's: the teardown then closed the new owner's port. It is called
-// with no stripe held, because the new owner has its own.
-func (w *Watcher) reclaim(torn []PortKey) {
+// with no stripe held, because the new owner has its own. A Service skip reports
+// true for is left out; a nil skip leaves out none.
+func (w *Watcher) reclaim(torn []PortKey, skip func(*corev1.Service) bool) {
 	if len(torn) == 0 {
 		return
 	}
 	for _, item := range w.informers().svcs.GetStore().List() {
 		svc, ok := item.(*corev1.Service)
-		if !ok {
+		if !ok || (skip != nil && skip(svc)) {
 			continue
 		}
 		if slices.ContainsFunc(servedKeys(svc), func(k PortKey) bool { return slices.Contains(torn, k) }) {
@@ -522,7 +523,7 @@ func (w *Watcher) dropKeys(key string, keys []PortKey) {
 			w.proxy.ReconcileDelete(k)
 		}
 	}()
-	w.reclaim(keys)
+	w.reclaim(keys, nil)
 }
 
 // dropUnexplained tears down every routing-table key that its owning Service is

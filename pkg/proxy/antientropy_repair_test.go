@@ -261,3 +261,146 @@ func TestAntiEntropyRepairsALostNodePortChange(t *testing.T) {
 		})
 	}
 }
+
+// namedBackend returns default/<name> on orderVIP:orderPort and its slice with one
+// Ready backend at ip:8080.
+func namedBackend(name, ip string) (*corev1.Service, *discoveryv1.EndpointSlice) {
+	svc := orderService(orderVIP, orderPort)
+	svc.Name = name
+	sl := orderSlice(ip, 8080)
+	sl.Name = name + "-abc"
+	sl.Labels = map[string]string{discoveryv1.LabelServiceName: name}
+	return svc, sl
+}
+
+// assertRoutesTo asserts, once every port worker has applied what was sent to it,
+// that key has exactly the backend want, or none when want is empty.
+func assertRoutesTo(t *testing.T, w *Watcher, tbl *RoutingTable, key PortKey, want, when string) {
+	t.Helper()
+	if err := w.proxy.barrier(context.Background()); err != nil {
+		t.Fatalf("barrier: %v", err)
+	}
+	var wantAll, got []string
+	if want != "" {
+		wantAll = []string{want}
+	}
+	for _, be := range tbl.Backends(key) {
+		got = append(got, be.Addr().String())
+	}
+	if !slices.Equal(got, wantAll) {
+		t.Errorf("%s: %s routes to %v, want %v", when, key, got, wantAll)
+	}
+}
+
+// TestRepairHandsASparedPortToItsLiveOwner pins that a repair which spares a port
+// for its live owner also delivers that owner. The owner is the same in the API and
+// the store, so it does not diverge, while a deleted Service the store still holds
+// has the port. No relist succeeds here, so the repair alone must do it, again
+// after an event of the stale Service's slice has taken the port back.
+func TestRepairHandsASparedPortToItsLiveOwner(t *testing.T) {
+	t.Parallel()
+	const staleBackend, ownerBackend = "10.42.0.5:8080", "10.42.0.6:8080"
+	tests := []struct {
+		name string
+		// stale is the deleted Service's name; the live owner is "m-live".
+		stale string
+		// staleReady gives the stale Service a Ready backend in the store.
+		staleReady bool
+		// staleEvent delivers an event of the stale Service's slice after the first
+		// pass, and runs another.
+		staleEvent bool
+	}{
+		{name: "stale backends, stale name first", stale: "a-stale", staleReady: true},
+		{name: "stale backends, live name first", stale: "z-stale", staleReady: true},
+		{name: "no backends", stale: "a-stale"},
+		{name: "stale slice event between passes", stale: "a-stale", staleReady: true, staleEvent: true},
+		{name: "stale slice event between passes, no backends", stale: "z-stale", staleEvent: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			key := PortKey{ClusterIP: orderVIP, Port: orderPort, Protocol: netv1.ProtocolTCP}
+			stale, staleSlice := namedBackend(tt.stale, "10.42.0.5")
+			owner, ownerSlice := namedBackend("m-live", "10.42.0.6")
+			stored := []*discoveryv1.EndpointSlice{ownerSlice}
+			staleRoute := ""
+			if tt.staleReady {
+				stored = append(stored, staleSlice)
+				staleRoute = staleBackend
+			}
+
+			client := fake.NewSimpleClientset(owner.DeepCopy(), ownerSlice.DeepCopy())
+			down := apiOutage(client)
+			lister := fixedLister{svcs: []corev1.Service{*owner.DeepCopy()}, slices: []discoveryv1.EndpointSlice{*ownerSlice.DeepCopy()}}
+			w, tbl := seededWatcher(t, client, lister, &captureHandler{}, stale, stored...)
+			if err := w.informers().svcs.GetStore().Add(owner); err != nil {
+				t.Fatalf("store the live owner: %v", err)
+			}
+			assertRoutesTo(t, w, tbl, key, staleRoute, "before the pass")
+
+			if !passWithFailingRelist(w, down) {
+				t.Fatal("the stale Service was not reported as a divergence")
+			}
+			assertRoutesTo(t, w, tbl, key, ownerBackend, "after the pass")
+			if tt.staleEvent {
+				w.onSlice(staleSlice)
+				assertRoutesTo(t, w, tbl, key, staleRoute, "after the stale slice event")
+				if !passWithFailingRelist(w, down) {
+					t.Fatal("the stale Service was not reported as a divergence by the second pass")
+				}
+				assertRoutesTo(t, w, tbl, key, ownerBackend, "after the second pass")
+			}
+			if n := w.relists.Load(); n != 0 {
+				t.Errorf("relists = %d with the API down, want 0", n)
+			}
+		})
+	}
+}
+
+// TestRepairReturnsAPortTakenAfterTheListWasRead pins that a repair which tears a
+// port down gives it back to a Service that took it over after the live list was
+// read, and not to the stale Service the store still holds.
+func TestRepairReturnsAPortTakenAfterTheListWasRead(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// compared puts the new owner in the store before the views are compared, so
+		// it diverges as well; otherwise it arrives after the comparison.
+		compared bool
+	}{
+		{name: "in the store when the views are compared", compared: true},
+		{name: "in the store after the views are compared"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			key := PortKey{ClusterIP: orderVIP, Port: orderPort, Protocol: netv1.ProtocolTCP}
+			stale, staleSlice := namedBackend("a-stale", "10.42.0.5")
+			stale.ResourceVersion = "5"
+			owner, ownerSlice := namedBackend("m-new", "10.42.0.6")
+			owner.ResourceVersion = "12"
+			w, tbl := seededWatcher(t, fake.NewSimpleClientset(), fixedLister{}, &captureHandler{}, stale, staleSlice, ownerSlice)
+			take := func() {
+				if err := w.informers().svcs.GetStore().Add(owner); err != nil {
+					t.Fatalf("store the new owner: %v", err)
+				}
+				w.onService(owner)
+			}
+			live := newServiceView()
+			live.svcRV, live.sliceRV = "10", "10"
+
+			if tt.compared {
+				take()
+			}
+			divs := w.divergences(live, storeView(w.informers()))
+			if len(divs["default/a-stale"]) == 0 {
+				t.Fatal("the stale Service does not diverge; the fixture is wrong")
+			}
+			if !tt.compared {
+				take()
+			}
+			w.repairDiverging(live, divs)
+			assertRoutesTo(t, w, tbl, key, "10.42.0.6:8080", "after the repair")
+		})
+	}
+}
