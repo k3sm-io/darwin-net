@@ -154,8 +154,9 @@ func TestRepairOfAStaleServiceSparesTheLiveOwner(t *testing.T) {
 // TestAntiEntropyRepairsALostNodePortChange pins that a nodePort change whose
 // watch event was lost reaches the proxy through an anti-entropy pass: the old
 // NodePort listener is closed, the new one is open, and the ClusterIP listener is
-// not disturbed. The first pass's relist fails, so the repair alone must do it, and
-// while the store still has the old value the next pass must not bring it back.
+// not disturbed. No relist succeeds in the first pass, so the repair alone must do
+// it, and while the store still has the old value the next pass must not bring it
+// back.
 func TestAntiEntropyRepairsALostNodePortChange(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -478,5 +479,82 @@ func TestFailedRelistBacksOff(t *testing.T) {
 	}
 	if w.antiEntropyPass(ctx) {
 		t.Error("the relisted store still diverges")
+	}
+}
+
+// TestProxyOnlyNodePortDifferenceRepairsWithoutRelist pins that a nodePort only the
+// proxy has wrong, while the store agrees with the API, is repaired by delivering
+// the stored Service again: the pass reads nothing through the client, keeps the
+// informers and the sync signal, and the next pass is clean.
+func TestProxyOnlyNodePortDifferenceRepairsWithoutRelist(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// proxied is the nodePort the proxy was last given, current the one the store
+		// and the API have; 0 is none.
+		proxied, current int32
+		want             []string
+	}{
+		{name: "changed", proxied: 30080, current: 30081, want: []string{":30081"}},
+		{name: "withdrawn", proxied: 30080},
+		{name: "added", current: 30080, want: []string{":30080"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			withNodePort := func(np int32) *corev1.Service {
+				p := svcPort("http", orderPort)
+				p.NodePort = np
+				return staleService(p)
+			}
+			current, sl := withNodePort(tt.current), orderSlice("10.42.0.5", 8080)
+			nodePorts := &exclusiveNodePorts{held: make(map[string]*fakeListener)}
+			binder := newRecordingBinder()
+			px := New(NewRoutingTable(netip.Prefix{}), withAliasManager(newNoopAliasManager()), withBinder(binder),
+				withListenNodePort(nodePorts.listen), WithLogger(slog.New(slog.DiscardHandler)))
+			startProxy(t, px)
+
+			client := fake.NewSimpleClientset(current.DeepCopy(), sl.DeepCopy())
+			lister := fixedLister{svcs: []corev1.Service{*current.DeepCopy()}, slices: []discoveryv1.EndpointSlice{*sl.DeepCopy()}}
+			w := NewWatcher(client, px, slog.New(slog.DiscardHandler), withLiveLister(lister), withConfirmDelay(0))
+			if err := w.informers().svcs.GetStore().Add(current); err != nil {
+				t.Fatalf("seed service: %v", err)
+			}
+			if err := w.informers().slices.GetStore().Add(sl); err != nil {
+				t.Fatalf("seed slice: %v", err)
+			}
+			w.reconcileService(withNodePort(tt.proxied))
+			w.setSynced(true)
+			if err := px.barrier(ctx); err != nil {
+				t.Fatalf("barrier: %v", err)
+			}
+			first := w.informers()
+
+			if !w.antiEntropyPass(ctx) {
+				t.Fatal("the nodePort only the proxy has was not reported as a divergence")
+			}
+			if err := px.barrier(ctx); err != nil {
+				t.Fatalf("barrier: %v", err)
+			}
+			if got := slices.Sorted(maps.Keys(nodePorts.open())); !slices.Equal(got, tt.want) {
+				t.Errorf("open NodePort listeners = %v, want %v", got, tt.want)
+			}
+			if n := binder.count(); n != 1 {
+				t.Errorf("the ClusterIP listener was bound %d times, want 1", n)
+			}
+			if n := w.relists.Load(); n != 0 || w.informers() != first {
+				t.Errorf("relists = %d, informers replaced: %v; want neither", n, w.informers() != first)
+			}
+			if got := client.Actions(); len(got) != 0 {
+				t.Errorf("the pass made %d requests through the client, want none: %v", len(got), got)
+			}
+			if !w.Synced() {
+				t.Error("the repair left Synced() false")
+			}
+			if w.antiEntropyPass(ctx) {
+				t.Error("the pass after the repair still reports a divergence")
+			}
+		})
 	}
 }

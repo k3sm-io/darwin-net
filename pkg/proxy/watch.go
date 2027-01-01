@@ -77,12 +77,13 @@ type Watcher struct {
 	confirmDelay time.Duration
 
 	// episodeRelisted, nextRelist and relistBackoff throttle relist to at most once
-	// per divergence episode (a run of consecutive diverging passes), and no sooner
-	// than relistBackoff after the previous relist; one that failed counts for
-	// neither, and nextRelistRetry and relistRetryDelay hold off the next attempt
-	// instead. They are touched only by the anti-entropy goroutine, so they need no
-	// lock. now is the clock they are read against; it is set at construction (tests
-	// replace it). relists counts completed relists (diagnostics and tests).
+	// per divergence episode (a run of consecutive passes that find the store
+	// diverging), and no sooner than relistBackoff after the previous relist; one
+	// that failed counts for neither, and nextRelistRetry and relistRetryDelay hold
+	// off the next attempt instead. They are touched only by the anti-entropy
+	// goroutine, so they need no lock. now is the clock they are read against; it is
+	// set at construction (tests replace it). relists counts completed relists
+	// (diagnostics and tests).
 	episodeRelisted  bool
 	nextRelist       time.Time
 	relistBackoff    time.Duration
