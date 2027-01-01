@@ -73,11 +73,12 @@ const udpFlowIdleTimeout = 30 * time.Second
 //     when a worker exits on its own delete event (the only other mutator besides
 //     shutdown(), which clears the whole map). Reconcile callers otherwise send on
 //     a worker's channel without holding mu beyond the lookup.
-//   - A worker that receives a delete event (nil port) removes itself from the
-//     map and closes w.stop before it returns, under one removeWorker critical
-//     section, so a caller blocked mid-send to a dying worker unblocks instead
-//     of hanging, and a caller arriving after removal spawns a fresh worker
-//     instead of reaching a dead one (see removeWorker for the race proof).
+//   - A worker that receives a delete event (nil port) tears its port down and
+//     exits only if no later event is on its way to it: senders count themselves
+//     in w.sent under mu, and removeWorker compares that count in the same
+//     critical section that takes the worker out of the map. So no event is left
+//     unread in a dead worker's channel, and a caller arriving after removal
+//     spawns a fresh worker (see removeWorker for the race proof).
 //   - The RoutingTable has its own internal lock and is shared read-only by the
 //     accept paths and written by the workers.
 type Proxy struct {
@@ -507,6 +508,9 @@ type portWorker struct {
 	ch   chan portEvent
 	stop chan struct{}
 	done chan struct{}
+	// sent counts the events callers have committed to send on ch, each counted
+	// before its send. Guarded by Proxy.mu.
+	sent uint64
 }
 
 // portEvent is a desired-state update for one ClusterIP:port delivered to its
@@ -659,7 +663,7 @@ func (p *Proxy) reconcileServicePort(svc serviceRef, clusterIP string, port *net
 		p.log.Debug("infra VIP exempt from proxy ownership (node-local binder owns it)", "vip", key.String())
 		return nil
 	}
-	w := p.worker(key)
+	w := p.worker(key) // counts the send below in w.sent
 	if w == nil {
 		return errors.New("proxy: shutting down")
 	}
@@ -691,11 +695,18 @@ func (p *Proxy) barrier(ctx context.Context) error {
 	p.mu.Unlock()
 	for _, w := range ws {
 		done := make(chan struct{})
+		p.mu.Lock()
+		w.sent++
+		p.mu.Unlock()
 		select {
 		case w.ch <- portEvent{barrier: done}:
 		case <-w.stop:
 			continue
 		case <-ctx.Done():
+			// Never sent: take the count back, or the worker would wait for it.
+			p.mu.Lock()
+			w.sent--
+			p.mu.Unlock()
 			return ctx.Err()
 		}
 		select {
@@ -713,6 +724,9 @@ func (p *Proxy) barrier(ctx context.Context) error {
 func (p *Proxy) ReconcileDelete(key PortKey) {
 	p.mu.Lock()
 	w := p.workers[key]
+	if w != nil {
+		w.sent++
+	}
 	p.mu.Unlock()
 	if w == nil {
 		return
@@ -723,7 +737,8 @@ func (p *Proxy) ReconcileDelete(key PortKey) {
 	}
 }
 
-// worker returns the worker for key, starting it if necessary. It returns nil if
+// worker returns the worker for key, starting it if necessary, and counts one
+// event in its sent: the caller must go on to send exactly one. It returns nil if
 // the proxy is shutting down.
 func (p *Proxy) worker(key PortKey) *portWorker {
 	p.mu.Lock()
@@ -734,6 +749,7 @@ func (p *Proxy) worker(key PortKey) *portWorker {
 	default:
 	}
 	if w, ok := p.workers[key]; ok {
+		w.sent++
 		return w
 	}
 	w := &portWorker{
@@ -741,39 +757,41 @@ func (p *Proxy) worker(key PortKey) *portWorker {
 		ch:   make(chan portEvent, 16),
 		stop: make(chan struct{}),
 		done: make(chan struct{}),
+		sent: 1,
 	}
 	p.workers[key] = w
 	go p.runWorker(w)
 	return w
 }
 
-// removeWorker deletes w from the workers map — a compare-and-delete against the
-// current entry for w.key, since shutdown() (the other map mutator) may have
-// already cleared the whole map concurrently — and, only if this call actually
-// removed the entry, closes w.stop.
+// removeWorker takes w out of the workers map and closes w.stop, unless an event
+// w has not received yet is on its way, and reports whether w must exit. received
+// is how many events w has read from its channel.
 //
-// The compare-and-delete and the close-iff-removed decision share the p.mu
-// critical section that guards worker() and shutdown(), which makes this
+// The comparison, the delete and the close decision share the p.mu critical
+// section that guards every sender's lookup and shutdown(), which makes this
 // race-free two ways:
 //
-//   - Against worker(): a concurrent worker() call either observes w still in
-//     the map (returns w, as if the delete hadn't started) or observes it
-//     already gone (spawns a fresh worker). The closed w.stop covers the first
-//     case — a caller that got w before removeWorker's lock ran is blocked in
-//     ReconcilePolicy/ReconcileDelete's `select { case w.ch <- ev: ; case
-//     <-w.stop: }`; closing w.stop unblocks it instead of leaving it to hang on
-//     w's unread, 16-buffered channel once runWorker has stopped reading it.
+//   - Against a sender: a caller either found w in the map first, and is then
+//     counted in w.sent, so w stays alive to read its event; or it looks after
+//     the delete and spawns a fresh worker. Without the count, an event sent
+//     between the delete event and this call (a port removed and added back)
+//     would sit unread in the dead worker's buffered channel and be lost.
 //   - Against shutdown(): shutdown() clears the whole map under p.mu, then
 //     closes w.stop for every worker it captured, outside the lock. Whichever
 //     critical section runs first empties the map for the other, so exactly
 //     one of the two closes w.stop — skipping the close on a failed
 //     compare-and-delete is what prevents a double-close panic on the race.
 //
-// Called exactly once, from runWorker's own delete-event branch, immediately
-// before it returns.
-func (p *Proxy) removeWorker(w *portWorker) {
+// Called only from runWorker, for a worker whose port is torn down; on true the
+// worker returns.
+func (p *Proxy) removeWorker(w *portWorker, received uint64) bool {
 	p.mu.Lock()
 	removed := p.workers[w.key] == w
+	if removed && w.sent != received {
+		p.mu.Unlock()
+		return false
+	}
 	if removed {
 		delete(p.workers, w.key)
 	}
@@ -781,6 +799,7 @@ func (p *Proxy) removeWorker(w *portWorker) {
 	if removed {
 		close(w.stop)
 	}
+	return true
 }
 
 // runWorker is the per-VIP serialized reconcile loop. It is the only goroutine
@@ -803,6 +822,10 @@ func (p *Proxy) runWorker(w *portWorker) {
 	// next re-attempt for it. Both are cleared as soon as an open succeeds.
 	var pending *netv1.ServicePort
 	backoff := openRetryInitial
+	// received counts the events read from w.ch; deleted is true while the last
+	// desired state was a delete, so the worker owns no socket and should exit.
+	var received uint64
+	deleted := false
 	retry := time.NewTimer(openRetryInitial)
 	retry.Stop() // armed only after a failed open (Go 1.23+ Stop admits no stale fire)
 	defer retry.Stop()
@@ -832,8 +855,12 @@ func (p *Proxy) runWorker(w *portWorker) {
 				open(pending)
 			}
 		case ev := <-w.ch:
+			received++
 			if ev.barrier != nil {
 				close(ev.barrier)
+				if deleted && p.removeWorker(w, received) {
+					return
+				}
 				continue
 			}
 			if ev.port == nil {
@@ -841,10 +868,17 @@ func (p *Proxy) runWorker(w *portWorker) {
 					ln.Close()
 					ln = nil
 				}
+				pending = nil
+				retry.Stop()
+				backoff = openRetryInitial
 				p.table.Delete(w.key)
-				p.removeWorker(w)
-				return
+				deleted = true
+				if p.removeWorker(w, received) {
+					return
+				}
+				continue // a later event is on its way: serve it
 			}
+			deleted = false
 			p.table.installEndpoints(w.key, ev.svc, ev.endpoints, ev.policy, ev.affinity, ev.source)
 			if ln == nil {
 				open(ev.port)
