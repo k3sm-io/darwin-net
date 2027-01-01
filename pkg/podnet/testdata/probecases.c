@@ -45,12 +45,13 @@
  * It prints READY, waits for end-of-file on stdin, releases its threads from a
  * barrier, and prints one line:
  *
- *   RESULT DIALS=<planned> LOOP=<n> POD=<n> FAILED=<n> ERRNO=<first failure> LEAK=<0|1>
+ *   RESULT DIALS=<planned> LOOP=<n> POD=<n> FAILED=<n> ERRNO=<first failure> LEAK=<0..3>
  *
  * A dial counts for LOOP or POD only when it connected, its peer was read, and
  * the listener answered (tcp: it accepted and closed; udp: it echoed a byte).
- * LEAK=1 means the guard port was still bound when every dial was over but the
- * children were still alive: a fork copied the guard into one of them.
+ * LEAK names what was still bound on 127.0.0.1 when every dial was over but the
+ * children were still alive, so a fork copied it into one of them: 1 for the
+ * guard, 2 for a probe of <port>, 3 for both.
  */
 
 #include <arpa/inet.h>
@@ -392,8 +393,8 @@ static void fork_children(int n, int results, const int hold[2]) {
     }
 }
 
-/* guard_leaked reports whether the guard port stays bound although nothing dials. */
-static int guard_leaked(int port) {
+/* still_bound reports whether 127.0.0.1:port stays bound although nothing dials. */
+static int still_bound(int type, int port) {
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
@@ -401,7 +402,7 @@ static int guard_leaked(int port) {
     sa.sin_port = htons((unsigned short)port);
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     for (int i = 0; i < WAIT_MS / 10; i++) {
-        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        int s = socket(AF_INET, type, 0);
         if (s < 0) {
             die("socket");
         }
@@ -498,7 +499,10 @@ int main(int argc, char **argv) {
         sum.pod += got == DIAL_POD;
         sum.failed += got == DIAL_FAIL;
     }
-    int leak = forks > 0 && guard_leaked(guard_port);
+    int leak = 0;
+    if (forks > 0) {
+        leak = still_bound(SOCK_DGRAM, guard_port) + 2 * still_bound(g_type, g_port);
+    }
     printf("RESULT DIALS=%d LOOP=%d POD=%d FAILED=%d ERRNO=%d LEAK=%d\n",
            threads * g_rounds + forks, sum.loop, sum.pod, sum.failed, sum.err, leak);
     fflush(stdout);

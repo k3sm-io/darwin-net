@@ -148,7 +148,7 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 						i, right, dials, wrong, failed, syscall.Errno(errno), maxFail)
 				}
 				if leak != 0 {
-					t.Errorf("dialler %d: a forked child holds the guard port", i)
+					t.Errorf("dialler %d: LEAK=%d: a forked child holds the guard (1), a probe of the dialled port (2) or both (3)", i, leak)
 				}
 				if want := fmt.Sprintf("probe guard %s:%d stayed busy", probePodIP, guard); tc.guardTaken && !strings.Contains(run.stderr, want) {
 					t.Errorf("dialler %d: trace lacks %q:\n%s", i, want, run.stderr)

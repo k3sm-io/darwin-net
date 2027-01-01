@@ -1885,28 +1885,104 @@ static void k3sm_interconnect_cfg_init(void) {
 
 /*
  * k3sm_probe_mu lets one thread of this process probe at a time (see THE GUARD
- * below). fork() waits for it, so a child never inherits another thread's guard
- * socket, whose copy would keep the guard port bound for the child's lifetime.
- *
- * A dial holds it only with every signal blocked, so no handler can interrupt
- * that dial, fork() and wait here for the thread it interrupted. The fork
- * handlers do NOT block signals: a signal handler that runs on the forking
- * thread between prepare and parent finds the mutex held by its own thread. If
- * it dials, it waits out K3SM_PROBE_WAIT_NS and probes unguarded; if it forks,
- * it deadlocks in prepare.
+ * below). It only orders the probes; it does not protect a fork, because a dial
+ * that cannot get it in time probes all the same.
  */
 static pthread_mutex_t k3sm_probe_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/*
+ * THE FORK GATE. A child inherits every descriptor of its parent, so a fork()
+ * while ANY thread has a probe or guard socket open would leave that socket
+ * bound for the child's lifetime. An inherited probe is the worse one: the
+ * probed port then reads as held, and every dial to it is moved to an address
+ * that is bound but never answers, and hangs.
+ *
+ * So every thread, with or without k3sm_probe_mu, is counted in k3sm_probe_open
+ * from before the socket() to after the close(), and fork() waits for that count
+ * to reach 0. k3sm_probe_forker is the thread between prepare and parent, 0 for
+ * none; while it is set, other threads open nothing. Each side writes its own
+ * variable before it reads the other's, sequentially consistent, so they cannot
+ * both go ahead. Counted sections are a few system calls with every signal
+ * blocked, so the fork waits for microseconds.
+ *
+ * The forking thread itself may pass the gate: a signal handler that dials on it
+ * closes its sockets before the thread gets to fork.
+ *
+ * K3SM_PROBE_GATE_NS bounds both waits. It is reached only where the other side
+ * no longer exists: in the child of a raw fork, which runs no handler and can
+ * inherit either variable set by a thread it does not have.
+ */
+#define K3SM_PROBE_GATE_NS 1000000000ull
+static uintptr_t k3sm_probe_forker;
+static int k3sm_probe_open;
+
+static uint64_t k3sm_probe_now(void);
+static void k3sm_probe_pause(void);
+static int k3sm_probe_wait(int *tries, uint64_t deadline);
+
+/* k3sm_probe_enter counts this thread in before it opens a probe or guard
+ * socket. Calls do not nest: a fork that starts in between would wait for the
+ * outer one while the inner one waits for the fork. */
+static void k3sm_probe_enter(void) {
+    const uintptr_t self = (uintptr_t)pthread_self();
+    uint64_t deadline = 0;
+    for (;;) {
+        (void)__atomic_add_fetch(&k3sm_probe_open, 1, __ATOMIC_SEQ_CST);
+        uintptr_t forker = __atomic_load_n(&k3sm_probe_forker, __ATOMIC_SEQ_CST);
+        if (forker == 0 || forker == self) {
+            return;
+        }
+        (void)__atomic_sub_fetch(&k3sm_probe_open, 1, __ATOMIC_SEQ_CST);
+        if (deadline == 0) {
+            deadline = k3sm_probe_now() + K3SM_PROBE_GATE_NS;
+        } else if (k3sm_probe_now() >= deadline) {
+            (void)__atomic_compare_exchange_n(&k3sm_probe_forker, &forker, 0, 0, __ATOMIC_SEQ_CST,
+                                              __ATOMIC_SEQ_CST);
+            deadline = 0;
+            continue;
+        }
+        k3sm_probe_pause();
+    }
+}
+
+/* k3sm_probe_leave counts this thread out after it closed the socket. */
+static void k3sm_probe_leave(void) {
+    (void)__atomic_sub_fetch(&k3sm_probe_open, 1, __ATOMIC_SEQ_CST);
+}
+
 static void k3sm_probe_fork_prepare(void) {
-    (void)pthread_mutex_lock(&k3sm_probe_mu);
+    const int saved = errno;
+    const uintptr_t self = (uintptr_t)pthread_self();
+    const uint64_t deadline = k3sm_probe_now() + K3SM_PROBE_GATE_NS;
+    int tries = 0;
+    for (;;) {
+        uintptr_t forker = 0;
+        if (__atomic_compare_exchange_n(&k3sm_probe_forker, &forker, self, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST) ||
+            forker == self) {
+            break;
+        }
+        if (!k3sm_probe_wait(&tries, deadline)) {
+            __atomic_store_n(&k3sm_probe_forker, self, __ATOMIC_SEQ_CST);
+            break;
+        }
+    }
+    while (__atomic_load_n(&k3sm_probe_open, __ATOMIC_SEQ_CST) != 0 &&
+           k3sm_probe_wait(&tries, deadline)) {
+    }
+    errno = saved;
 }
 
 static void k3sm_probe_fork_parent(void) {
-    (void)pthread_mutex_unlock(&k3sm_probe_mu);
+    __atomic_store_n(&k3sm_probe_forker, 0, __ATOMIC_SEQ_CST);
 }
 
+/* The child has one thread: nothing is open, and a mutex that another thread of
+ * the parent held has no owner here. */
 static void k3sm_probe_fork_child(void) {
     (void)pthread_mutex_init(&k3sm_probe_mu, NULL);
+    __atomic_store_n(&k3sm_probe_open, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&k3sm_probe_forker, 0, __ATOMIC_SEQ_CST);
 }
 
 /*
@@ -1915,7 +1991,7 @@ static void k3sm_probe_fork_child(void) {
  * from another library's fork handler, or from one thread while another forks.
  * Registering there could take libpthread's atfork lock twice, or leave a child
  * with a pthread_once that never finishes. A failure is not reported; its cost
- * is that a fork during a dial may copy the guard.
+ * is that a fork during a dial may copy a probe or the guard.
  */
 __attribute__((constructor)) static void k3sm_probe_register_fork(void) {
     (void)pthread_atfork(k3sm_probe_fork_prepare, k3sm_probe_fork_parent, k3sm_probe_fork_child);
@@ -2281,9 +2357,11 @@ static void k3sm_interconnect_pin_failed(int err) {
  *   - across the pod by a guard socket, a UDP socket bound WITHOUT any reuse
  *     option to <pod ip>:K3SM_PROBE_GUARD_PORT. The kernel gives it to one
  *     process at a time, and releases it when the holder closes it or dies;
- *   - across the threads of one process by k3sm_probe_mu, which also keeps a
- *     fork() from copying the guard into a child.
- * Both waits share one budget, K3SM_PROBE_WAIT_NS. Under the guard, two
+ *   - across the threads of one process by k3sm_probe_mu.
+ * A fork() waits until no thread has a probe or the guard open (see THE FORK
+ * GATE above), so a child inherits neither.
+ * The waits for the mutex and the guard share one budget, K3SM_PROBE_WAIT_NS.
+ * Under the guard, two
  * EADDRINUSE in a row read as held; the second probe is there because a
  * process that gave up waiting, or one with an older shim, probes unguarded.
  *
@@ -2309,12 +2387,12 @@ static void k3sm_interconnect_pin_failed(int err) {
  *     lands between the guard's socket() and its fcntl() hands the child a
  *     guard without close-on-exec, which it keeps until it exits; one that
  *     lands later hands over a guard that closes at exec. Until then every dial
- *     of the pod probes unguarded. The same holds for a fork() while a thread
- *     that could not get k3sm_probe_mu probes: its child keeps the PROBE, and
- *     the probed port reads as held for as long.
+ *     of the pod probes unguarded. The same calls can hand over a PROBE, and the
+ *     probed port then reads as held for as long, so dials to it hang.
  *   - The child of a raw fork can also inherit k3sm_probe_mu locked by a thread
  *     it does not have. Each of its loopback dials then waits out the whole
- *     budget and probes unguarded.
+ *     budget and probes unguarded. Its first dial, or each of its own fork()
+ *     calls, can also wait out K3SM_PROBE_GATE_NS once.
  *   - A wildcard UDP socket on the guard port anywhere on the host, or an
  *     application using <pod ip>:K3SM_PROBE_GUARD_PORT over UDP, disables the
  *     guard, and dials fall back to repeated probing.
@@ -2431,7 +2509,8 @@ static int k3sm_probe_bound(int type, const struct sockaddr *sa, socklen_t salen
 }
 
 /* k3sm_probe_held probes sa up to tries times, with a random gap in between when
- * gaps is set and a yield otherwise, and reports whether EVERY probe found it bound. */
+ * gaps is set (probing without the guard) and a yield otherwise, and reports
+ * whether EVERY probe found it bound. */
 static int k3sm_probe_held(int type, const struct sockaddr *sa, socklen_t salen, int tries, int gaps) {
     for (int i = 0; i < tries; i++) {
         if (i > 0 && gaps) {
@@ -2440,7 +2519,15 @@ static int k3sm_probe_held(int type, const struct sockaddr *sa, socklen_t salen,
             /* Let an unguarded prober on this core close its probe. */
             (void)sched_yield();
         }
-        if (!k3sm_probe_bound(type, sa, salen)) {
+        /* Under the guard the caller is already counted in. */
+        if (gaps) {
+            k3sm_probe_enter();
+        }
+        int bound = k3sm_probe_bound(type, sa, salen);
+        if (gaps) {
+            k3sm_probe_leave();
+        }
+        if (!bound) {
             return 0;
         }
     }
@@ -2448,8 +2535,8 @@ static int k3sm_probe_held(int type, const struct sockaddr *sa, socklen_t salen,
 }
 
 /* k3sm_probe_lock takes k3sm_probe_mu before deadline and reports whether it
- * did. It never blocks on the mutex, so a handler that dials while its thread
- * is inside fork() gives up instead of deadlocking. */
+ * did. It never blocks on the mutex: other threads may hold it for a whole wait
+ * for the guard each, and the child of a raw fork may find it locked for good. */
 static int k3sm_probe_lock(uint64_t deadline) {
     int tries = 0;
     while (pthread_mutex_trylock(&k3sm_probe_mu) != 0) {
@@ -2485,17 +2572,22 @@ static int k3sm_guard_try(void) {
 /* k3sm_guard_take returns the guard socket, or -1 when it could not be bound
  * before deadline. Only EADDRINUSE is waited for. *timedout reports that this
  * call waited in vain and started a back-off; a call that found the deadline
- * already spent on the mutex never waited, and starts none. */
+ * already spent on the mutex never waited, and starts none. With the guard, the
+ * thread stays counted in the fork gate until the caller closes the socket and
+ * calls k3sm_probe_leave. */
 static int k3sm_guard_take(uint64_t deadline, int *timedout) {
     int wait = k3sm_probe_now() >= __atomic_load_n(&k3sm_probe_no_wait_until, __ATOMIC_RELAXED);
     int tries = 0;
     for (;;) {
+        k3sm_probe_enter();
         int g = k3sm_guard_try();
+        int err = errno;
         if (g >= 0) {
             __atomic_store_n(&k3sm_probe_no_wait_until, 0, __ATOMIC_RELAXED);
             return g;
         }
-        if (errno != EADDRINUSE || !wait) {
+        k3sm_probe_leave();
+        if (err != EADDRINUSE || !wait) {
             return -1;
         }
         if (!k3sm_probe_wait(&tries, deadline)) {
@@ -2559,6 +2651,7 @@ static int k3sm_pod_holds_port(int fd, unsigned port) {
         k3sm_probe_held(type, (const struct sockaddr *)&in6, (socklen_t)sizeof in6, tries, guard < 0);
     if (guard >= 0) {
         close(guard);
+        k3sm_probe_leave();
     }
     if (locked) {
         (void)pthread_mutex_unlock(&k3sm_probe_mu);
