@@ -1887,8 +1887,13 @@ static void k3sm_interconnect_cfg_init(void) {
  * k3sm_probe_mu lets one thread of this process probe at a time (see THE GUARD
  * below). fork() waits for it, so a child never inherits another thread's guard
  * socket, whose copy would keep the guard port bound for the child's lifetime.
- * A thread holds it only with every signal blocked, so no handler can fork()
- * and wait here for the thread it interrupted.
+ *
+ * A dial holds it only with every signal blocked, so no handler can interrupt
+ * that dial, fork() and wait here for the thread it interrupted. The fork
+ * handlers do NOT block signals: a signal handler that runs on the forking
+ * thread between prepare and parent finds the mutex held by its own thread. If
+ * it dials, it waits out K3SM_PROBE_WAIT_NS and probes unguarded; if it forks,
+ * it deadlocks in prepare.
  */
 static pthread_mutex_t k3sm_probe_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1902,6 +1907,18 @@ static void k3sm_probe_fork_parent(void) {
 
 static void k3sm_probe_fork_child(void) {
     (void)pthread_mutex_init(&k3sm_probe_mu, NULL);
+}
+
+/*
+ * The fork handlers are registered when the library loads, and not from
+ * k3sm_bind_cfg_init: the first bind, connect or sendto of a process can come
+ * from another library's fork handler, or from one thread while another forks.
+ * Registering there could take libpthread's atfork lock twice, or leave a child
+ * with a pthread_once that never finishes. A failure is not reported; its cost
+ * is that a fork during a dial may copy the guard.
+ */
+__attribute__((constructor)) static void k3sm_probe_register_fork(void) {
+    (void)pthread_atfork(k3sm_probe_fork_prepare, k3sm_probe_fork_parent, k3sm_probe_fork_child);
 }
 
 static void k3sm_bind_cfg_init(void) {
@@ -1928,10 +1945,6 @@ static void k3sm_bind_cfg_init(void) {
     }
     snprintf(k3sm_bind_cfg.podip_s, sizeof k3sm_bind_cfg.podip_s, "%s", ip);
     k3sm_bind_cfg.enabled = 1;
-    int ferr = pthread_atfork(k3sm_probe_fork_prepare, k3sm_probe_fork_parent, k3sm_probe_fork_child);
-    if (ferr != 0) {
-        k3sm_bind_trace("pthread_atfork failed errno=%d: a fork during a dial may copy the probe guard", ferr);
-    }
     k3sm_bind_trace("enabled: pod ip %s (wildcard binds >= %d rewritten)",
                     k3sm_bind_cfg.podip_s, K3SM_BIND_MIN_PORT);
 
@@ -2278,7 +2291,8 @@ static void k3sm_interconnect_pin_failed(int err) {
  * to K3SM_PROBE_UNGUARDED_TRIES times with random gaps. One successful bind
  * proves that nothing holds it; only a full run of EADDRINUSE reads as held.
  *
- * A guard that stays taken for a whole wait starts a back-off: for
+ * A wait for the guard that ends without it starts a back-off (a budget used up
+ * on k3sm_probe_mu alone does not, because it says nothing about the guard): for
  * K3SM_PROBE_BACKOFF_NS each dial tries the guard once and does not wait, so a
  * guard port lost for good costs the wait once per back-off, not once per
  * dial. A try that succeeds ends the back-off at once: the port was only busy,
@@ -2298,16 +2312,24 @@ static void k3sm_interconnect_pin_failed(int err) {
  *     of the pod probes unguarded. The same holds for a fork() while a thread
  *     that could not get k3sm_probe_mu probes: its child keeps the PROBE, and
  *     the probed port reads as held for as long.
+ *   - The child of a raw fork can also inherit k3sm_probe_mu locked by a thread
+ *     it does not have. Each of its loopback dials then waits out the whole
+ *     budget and probes unguarded.
  *   - A wildcard UDP socket on the guard port anywhere on the host, or an
  *     application using <pod ip>:K3SM_PROBE_GUARD_PORT over UDP, disables the
  *     guard, and dials fall back to repeated probing.
+ *   - A UDP dial to the guard port is never probed, so a UDP listener on
+ *     <pod ip>:K3SM_PROBE_GUARD_PORT is not reached through loopback.
+ *   - A process with one free descriptor spends it on the guard, cannot open the
+ *     probe, and answers "not held".
  *   - An application binding that UDP port in the microseconds a guard is up
  *     gets EADDRINUSE. So does a server binding <pod ip>:<port> while a probe
  *     of it is up, whatever reuse options it sets; a sidecar that polls
  *     localhost while its server starts can hit that.
  *   - A process stopped while it holds the guard keeps it until it continues.
  *   - Loopback dials of one pod wait for each other, and so does each
- *     unconnected loopback sendto().
+ *     unconnected loopback sendto(). A connect() on a non-blocking socket can
+ *     therefore block for about K3SM_PROBE_WAIT_NS when many dial at once.
  *
  * A moved TCP dial is source-pinned to the pod address (the pinning rung
  * below), so a host service it reaches sees the pod IP as the peer, not
@@ -2334,10 +2356,16 @@ static void k3sm_interconnect_pin_failed(int err) {
 #define K3SM_PROBE_GUARD_PORT 48321
 
 /*
- * The one budget for the mutex and the guard together. A model of this protocol
- * with 4 processes dialling without pause misread 0.9% of the dials at 2 ms and
- * 0.02% at 10 ms: a shorter wait sends more dials down the unguarded path, and
- * those mislead the guarded ones.
+ * The one budget for the mutex and the guard together. Measured with a model of
+ * this protocol, 4 processes dialling without pause; share of dials misread:
+ *
+ *                                               2 ms budget   10 ms budget
+ *   back-off always kept for its full 2 s       2.5 to 2.7%   2.5%
+ *   back-off ended by the first try that
+ *   gets the guard (what this file does)        0.9%          0.02%
+ *
+ * A shorter wait, or a longer back-off, sends more dials down the unguarded
+ * path, and those mislead the guarded ones.
  */
 #define K3SM_PROBE_WAIT_NS 10000000ull
 #define K3SM_PROBE_BACKOFF_NS 2000000000ull
@@ -2403,11 +2431,14 @@ static int k3sm_probe_bound(int type, const struct sockaddr *sa, socklen_t salen
 }
 
 /* k3sm_probe_held probes sa up to tries times, with a random gap in between when
- * gaps is set, and reports whether EVERY probe found it bound. */
+ * gaps is set and a yield otherwise, and reports whether EVERY probe found it bound. */
 static int k3sm_probe_held(int type, const struct sockaddr *sa, socklen_t salen, int tries, int gaps) {
     for (int i = 0; i < tries; i++) {
         if (i > 0 && gaps) {
             k3sm_probe_pause();
+        } else if (i > 0) {
+            /* Let an unguarded prober on this core close its probe. */
+            (void)sched_yield();
         }
         if (!k3sm_probe_bound(type, sa, salen)) {
             return 0;
@@ -2453,7 +2484,8 @@ static int k3sm_guard_try(void) {
 
 /* k3sm_guard_take returns the guard socket, or -1 when it could not be bound
  * before deadline. Only EADDRINUSE is waited for. *timedout reports that this
- * call waited in vain and started a back-off. */
+ * call waited in vain and started a back-off; a call that found the deadline
+ * already spent on the mutex never waited, and starts none. */
 static int k3sm_guard_take(uint64_t deadline, int *timedout) {
     int wait = k3sm_probe_now() >= __atomic_load_n(&k3sm_probe_no_wait_until, __ATOMIC_RELAXED);
     int tries = 0;
@@ -2467,6 +2499,9 @@ static int k3sm_guard_take(uint64_t deadline, int *timedout) {
             return -1;
         }
         if (!k3sm_probe_wait(&tries, deadline)) {
+            if (tries == 0) {
+                return -1;
+            }
             __atomic_store_n(&k3sm_probe_no_wait_until, k3sm_probe_now() + K3SM_PROBE_BACKOFF_NS,
                              __ATOMIC_RELAXED);
             *timedout = 1;
