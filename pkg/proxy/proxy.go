@@ -805,6 +805,10 @@ func (p *Proxy) removeWorker(w *portWorker, received uint64) bool {
 // runWorker is the per-VIP serialized reconcile loop. It is the only goroutine
 // permitted to open or close key's listeners.
 //
+// The nodePort is not part of key, so this loop is also what notices that it
+// changed: the old NodePort listeners are closed and the new ones opened, while
+// the ClusterIP listener stays as it is.
+//
 // A failed open is retried here on its own timer (openRetryInitial..openRetryMax),
 // not left to the next informer event: an event may never come, and a Service whose
 // sockets are unbound serves nothing. The retry re-uses the last desired port, so it
@@ -818,8 +822,8 @@ func (p *Proxy) runWorker(w *portWorker) {
 		}
 	}()
 
-	// pending is the desired port whose listener is not open yet; retry fires the
-	// next re-attempt for it. Both are cleared as soon as an open succeeds.
+	// pending is the desired port whose listeners are not all open yet; retry fires
+	// the next re-attempt for it. Both are cleared as soon as an open succeeds.
 	var pending *netv1.ServicePort
 	backoff := openRetryInitial
 	// received counts the events read from w.ch; deleted is true while the last
@@ -830,10 +834,16 @@ func (p *Proxy) runWorker(w *portWorker) {
 	retry.Stop() // armed only after a failed open (Go 1.23+ Stop admits no stale fire)
 	defer retry.Stop()
 
-	// open attempts the listener for port, arming the retry timer on failure. It is
-	// called only from this goroutine, so it may close over ln/pending/backoff.
+	// open brings the listeners to port's desired state, arming the retry timer on
+	// failure; it does nothing when they are there already. It is called only from
+	// this goroutine, so it may close over ln/pending/backoff.
 	open := func(port *netv1.ServicePort) {
-		l, err := p.openListener(w.key, port)
+		var err error
+		if ln == nil {
+			ln, err = p.openListener(w.key, port) // nil on error
+		} else {
+			err = p.syncNodePort(ln, port)
+		}
 		if err != nil {
 			p.log.Error("open service listener; retrying", "vip", w.key.String(), "retry-in", backoff, "err", err)
 			pending = port
@@ -841,8 +851,8 @@ func (p *Proxy) runWorker(w *portWorker) {
 			backoff = min(2*backoff, openRetryMax)
 			return
 		}
-		ln = l
 		pending = nil
+		retry.Stop()
 		backoff = openRetryInitial
 	}
 
@@ -851,7 +861,7 @@ func (p *Proxy) runWorker(w *portWorker) {
 		case <-w.stop:
 			return
 		case <-retry.C:
-			if ln == nil && pending != nil {
+			if pending != nil {
 				open(pending)
 			}
 		case ev := <-w.ch:
@@ -880,9 +890,7 @@ func (p *Proxy) runWorker(w *portWorker) {
 			}
 			deleted = false
 			p.table.installEndpoints(w.key, ev.svc, ev.endpoints, ev.policy, ev.affinity, ev.source)
-			if ln == nil {
-				open(ev.port)
-			}
+			open(ev.port)
 		}
 	}
 }
@@ -962,21 +970,48 @@ func (p *Proxy) openListener(key PortKey, port *netv1.ServicePort) (*listener, e
 	l.clusterIP = cl
 	go p.serve(cl, key, internalListener)
 
-	// NodePort listeners, load-balancing to ALL Ready backends via the external
-	// scope (externalTrafficPolicy: Cluster — PickStickyCluster ignores
-	// internalTrafficPolicy: Local while applying ClientIP session affinity over the
-	// Cluster pool; the splice does not preserve client src IP, so eTP:Local is not
-	// honored either).
-	if port.NodePort != 0 {
-		g, err := p.np.open(port.NodePort, func(nl net.Listener) { p.serve(nl, key, externalListener) })
-		if err != nil {
-			_ = cl.Close()
-			_ = p.alias.Remove(ctx, ip)
-			return nil, err
-		}
-		l.nodePorts = g
+	if err := p.syncNodePort(l, port); err != nil {
+		_ = cl.Close()
+		_ = p.alias.Remove(ctx, ip)
+		return nil, err
 	}
 	return l, nil
+}
+
+// syncNodePort makes l's NodePort listeners the ones port asks for. When the
+// nodePort differs from the open one it closes the old listeners first, so a
+// withdrawn NodePort is gone even if the new one cannot be bound yet; connections
+// they accepted keep running. On an error l has no NodePort listener. Only l's
+// worker may call it.
+//
+// NodePort listeners load-balance to ALL Ready backends via the external scope
+// (externalTrafficPolicy: Cluster — PickStickyCluster ignores
+// internalTrafficPolicy: Local while applying ClientIP session affinity over the
+// Cluster pool; the splice does not preserve client src IP, so eTP:Local is not
+// honored either). A UDP port has none (see openListener).
+func (p *Proxy) syncNodePort(l *listener, port *netv1.ServicePort) error {
+	if l.key.Protocol == netv1.ProtocolUDP {
+		return nil
+	}
+	var have int32
+	if l.nodePorts != nil {
+		have = l.nodePorts.port
+	}
+	if have == port.NodePort {
+		return nil
+	}
+	l.nodePorts.close()
+	l.nodePorts = nil
+	if port.NodePort == 0 {
+		return nil
+	}
+	key := l.key
+	g, err := p.np.open(port.NodePort, func(nl net.Listener) { p.serve(nl, key, externalListener) })
+	if err != nil {
+		return err
+	}
+	l.nodePorts = g
+	return nil
 }
 
 // internalListener and externalListener name the accept-path scope threaded through

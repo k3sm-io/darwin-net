@@ -369,7 +369,8 @@ func (w *Watcher) onService(obj any) {
 // renumbered, a changed protocol or ClusterIP, or a Service the proxy no longer
 // serves). The teardowns are sent first, so a NodePort that moves with a
 // renumbered port is being released by the time the new port binds it; the port
-// worker retries a bind that still finds it taken.
+// worker retries a bind that still finds it taken. A changed nodePort alone makes
+// no key stale: the port's own worker compares it (syncNodePort).
 func (w *Watcher) onServiceUpdate(oldObj, obj any) {
 	svc, ok := obj.(*corev1.Service)
 	if !ok {

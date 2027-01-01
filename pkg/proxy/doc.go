@@ -69,7 +69,10 @@ limitations under the License.
 // address in the set or none. The set can be swapped while the proxy runs
 // (PrepareNodePortAddresses, then Commit or Abort): every open NodePort binds
 // the new addresses first, all or nothing across NodePorts, and only a commit
-// closes the addresses that left the set. Closing a listener never closes the
+// closes the addresses that left the set. When a Service port's nodePort changes
+// or goes away, its old NodePort listeners are closed and the new ones opened
+// without touching its ClusterIP listener; a nodePort still held by the port it is
+// moving from is retried until it is free. Closing a listener never closes the
 // connections it accepted. NodePort listeners are bound in-process (a plain
 // net.Listen); they never go through the root netd helper — a >=1024 port needs
 // no privilege, so there is no helper NodePort path.
