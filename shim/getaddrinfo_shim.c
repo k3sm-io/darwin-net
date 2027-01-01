@@ -70,10 +70,10 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <netinet/tcp_fsm.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1883,6 +1883,27 @@ static void k3sm_interconnect_cfg_init(void) {
                     joined, k3sm_bind_cfg.icip_s);
 }
 
+/*
+ * k3sm_probe_mu lets one thread of this process probe at a time (see THE GUARD
+ * below). fork() waits for it, so a child never inherits another thread's guard
+ * socket, whose copy would keep the guard port bound for the child's lifetime.
+ * A thread holds it only with every signal blocked, so no handler can fork()
+ * and wait here for the thread it interrupted.
+ */
+static pthread_mutex_t k3sm_probe_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void k3sm_probe_fork_prepare(void) {
+    (void)pthread_mutex_lock(&k3sm_probe_mu);
+}
+
+static void k3sm_probe_fork_parent(void) {
+    (void)pthread_mutex_unlock(&k3sm_probe_mu);
+}
+
+static void k3sm_probe_fork_child(void) {
+    (void)pthread_mutex_init(&k3sm_probe_mu, NULL);
+}
+
 static void k3sm_bind_cfg_init(void) {
     memset(&k3sm_bind_cfg, 0, sizeof k3sm_bind_cfg);
 
@@ -1907,6 +1928,10 @@ static void k3sm_bind_cfg_init(void) {
     }
     snprintf(k3sm_bind_cfg.podip_s, sizeof k3sm_bind_cfg.podip_s, "%s", ip);
     k3sm_bind_cfg.enabled = 1;
+    int ferr = pthread_atfork(k3sm_probe_fork_prepare, k3sm_probe_fork_parent, k3sm_probe_fork_child);
+    if (ferr != 0) {
+        k3sm_bind_trace("pthread_atfork failed errno=%d: a fork during a dial may copy the probe guard", ferr);
+    }
     k3sm_bind_trace("enabled: pod ip %s (wildcard binds >= %d rewritten)",
                     k3sm_bind_cfg.podip_s, K3SM_BIND_MIN_PORT);
 
@@ -1969,151 +1994,6 @@ static void k3sm_bind_set_reuseaddr(int fd) {
 }
 
 /*
- * THE SO_REUSEPORT RECORD. The loopback rung's probe (see THE PROBE below)
- * cannot see a listener that set SO_REUSEPORT itself, so the bind rung notes
- * the descriptor of every such socket it sends to the pod address, and the
- * loopback rung asks the kernel about those descriptors before it probes.
- *
- * A note is only a hint: nothing interposes close(), so a number may be closed
- * or reused at any time. Every lookup therefore reads the socket's LIVE state
- * and trusts nothing noted. A lookup never erases a note: the note is taken
- * before the bind, so a dial on another thread can meet the socket before its
- * listen(), and erasing it there would lose the listener for good. Only
- * k3sm_own_fd_note replaces a note, when no slot is free.
- *
- * Each slot is one atomic int holding fd + 1, 0 for a free slot. There is no
- * lock, so fork() cannot strand one. A full table of live sockets, or a number
- * reused and noted again in the instant its old note is replaced, loses one
- * note; that listener is then missed through loopback, like one in another
- * process.
- */
-#define K3SM_MAX_OWN_FDS 64
-static int k3sm_own_fds[K3SM_MAX_OWN_FDS];
-
-/* k3sm_is_pod_addr reports whether sa is the pod address, as a v4 address or
- * as a v4-mapped v6 one. For either family it also stores sa's port. */
-static int k3sm_is_pod_addr(const struct sockaddr *sa, socklen_t len, unsigned *port) {
-    if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
-        struct sockaddr_in in;
-        memcpy(&in, sa, sizeof in);
-        *port = (unsigned)ntohs(in.sin_port);
-        return in.sin_addr.s_addr == k3sm_bind_cfg.podip.s_addr;
-    }
-    if (sa->sa_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6)) {
-        struct sockaddr_in6 in6;
-        memcpy(&in6, sa, sizeof in6);
-        *port = (unsigned)ntohs(in6.sin6_port);
-        return IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr) &&
-               memcmp(&in6.sin6_addr.s6_addr[12], &k3sm_bind_cfg.podip,
-                      sizeof k3sm_bind_cfg.podip) == 0;
-    }
-    return 0;
-}
-
-/* k3sm_own_fd_live reports whether a noted descriptor is still worth its slot:
- * a SO_REUSEPORT socket on the pod address, or one whose bind has not landed
- * yet. It may change errno. */
-static int k3sm_own_fd_live(int fd) {
-    int on = 0;
-    socklen_t ol = (socklen_t)sizeof on;
-    if (getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, &ol) != 0 || on == 0) {
-        return 0;
-    }
-    struct sockaddr_storage ss;
-    socklen_t sl = (socklen_t)sizeof ss;
-    memset(&ss, 0, sizeof ss);
-    if (getsockname(fd, (struct sockaddr *)&ss, &sl) != 0) {
-        return 0;
-    }
-    unsigned port = 0;
-    return k3sm_is_pod_addr((const struct sockaddr *)&ss, sl, &port) || port == 0;
-}
-
-/* k3sm_own_fd_note records fd when the caller set SO_REUSEPORT on it. It is
- * called just before a bind that lands on the pod address. errno is preserved,
- * and every failure leaves the bind itself untouched. */
-static void k3sm_own_fd_note(int fd) {
-    int saved = errno;
-    int on = 0;
-    socklen_t ol = (socklen_t)sizeof on;
-    if (getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, &ol) != 0 || on == 0) {
-        errno = saved;
-        return;
-    }
-    k3sm_bind_trace("fd=%d caller set SO_REUSEPORT: loopback dials from other processes of this pod "
-                    "will not find this socket",
-                    fd);
-    const int tag = fd + 1;
-    for (int i = 0; i < K3SM_MAX_OWN_FDS; i++) {
-        if (__atomic_load_n(&k3sm_own_fds[i], __ATOMIC_RELAXED) == tag) {
-            errno = saved;
-            return;
-        }
-    }
-    /* Free slots first; only a full table is searched for a stale note. */
-    for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < K3SM_MAX_OWN_FDS; i++) {
-            int old = __atomic_load_n(&k3sm_own_fds[i], __ATOMIC_RELAXED);
-            if (old != 0 && (pass == 0 || k3sm_own_fd_live(old - 1))) {
-                continue;
-            }
-            if (__atomic_compare_exchange_n(&k3sm_own_fds[i], &old, tag, 0, __ATOMIC_RELAXED,
-                                            __ATOMIC_RELAXED)) {
-                errno = saved;
-                return;
-            }
-        }
-    }
-    k3sm_bind_trace("fd=%d SO_REUSEPORT record full: loopback dials will not find this socket", fd);
-    errno = saved;
-}
-
-/*
- * k3sm_own_fd_holds reports whether a noted descriptor is, right now, a socket
- * of type on the pod address at port that can receive: a stream socket that
- * listens, or a datagram socket with no peer. The listen state comes from
- * TCP_CONNECTION_INFO because Darwin refuses to read SO_ACCEPTCONN
- * (ENOPROTOOPT, measured). It may change errno.
- */
-static int k3sm_own_fd_holds(int type, unsigned port) {
-    for (int i = 0; i < K3SM_MAX_OWN_FDS; i++) {
-        int tag = __atomic_load_n(&k3sm_own_fds[i], __ATOMIC_RELAXED);
-        if (tag == 0) {
-            continue;
-        }
-        int fd = tag - 1;
-        int t = 0;
-        socklen_t tl = (socklen_t)sizeof t;
-        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &tl) != 0 || t != type) {
-            continue;
-        }
-        struct sockaddr_storage ss;
-        socklen_t sl = (socklen_t)sizeof ss;
-        memset(&ss, 0, sizeof ss);
-        unsigned p = 0;
-        if (getsockname(fd, (struct sockaddr *)&ss, &sl) != 0 ||
-            !k3sm_is_pod_addr((const struct sockaddr *)&ss, sl, &p) || p != port) {
-            continue;
-        }
-        if (type == SOCK_STREAM) {
-            struct tcp_connection_info ti;
-            socklen_t il = (socklen_t)sizeof ti;
-            memset(&ti, 0, sizeof ti);
-            if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &ti, &il) == 0 &&
-                ti.tcpi_state == TCPS_LISTEN) {
-                return 1;
-            }
-            continue;
-        }
-        sl = (socklen_t)sizeof ss;
-        if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0 && errno == ENOTCONN) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/*
  * The interposed bind(). Every path returns the REAL bind()'s result, and no
  * libc call is made between that bind() and the return, so the caller sees the
  * kernel's errno untouched (a trace emitted after a failed bind would clobber
@@ -2160,9 +2040,6 @@ int k3sm_bind(int fd, const struct sockaddr *addr, socklen_t len) {
             inet_ntop(AF_INET, &in.sin_addr, buf, sizeof buf);
             k3sm_bind_trace("fd=%d AF_INET specific %s:%u -> passthrough", fd, buf,
                             (unsigned)ntohs(in.sin_port));
-            if (in.sin_addr.s_addr == k3sm_bind_cfg.podip.s_addr) {
-                k3sm_own_fd_note(fd);
-            }
             return bind(fd, addr, len);
         }
 
@@ -2178,7 +2055,6 @@ int k3sm_bind(int fd, const struct sockaddr *addr, socklen_t len) {
         k3sm_bind_set_reuseaddr(fd);
         k3sm_bind_trace("fd=%d AF_INET wildcard :%u -> REWRITE %s:%u", fd, port,
                         k3sm_bind_cfg.podip_s, port);
-        k3sm_own_fd_note(fd);
         return bind(fd, (const struct sockaddr *)&in, (socklen_t)sizeof in);
     }
 
@@ -2193,10 +2069,6 @@ int k3sm_bind(int fd, const struct sockaddr *addr, socklen_t len) {
         inet_ntop(AF_INET6, &in6.sin6_addr, buf, sizeof buf);
         k3sm_bind_trace("fd=%d AF_INET6 specific [%s]:%u -> passthrough", fd, buf,
                         (unsigned)ntohs(in6.sin6_port));
-        unsigned sport = 0;
-        if (k3sm_is_pod_addr((const struct sockaddr *)&in6, (socklen_t)sizeof in6, &sport)) {
-            k3sm_own_fd_note(fd);
-        }
         return bind(fd, addr, len);
     }
 
@@ -2240,7 +2112,6 @@ int k3sm_bind(int fd, const struct sockaddr *addr, socklen_t len) {
     k3sm_bind_set_reuseaddr(fd);
     k3sm_bind_trace("fd=%d AF_INET6 wildcard :%u (v6only=0) -> REWRITE [::ffff:%s]:%u", fd, port6,
                     k3sm_bind_cfg.podip_s, port6);
-    k3sm_own_fd_note(fd);
     return bind(fd, (const struct sockaddr *)&in6, (socklen_t)sizeof in6);
 }
 
@@ -2375,48 +2246,68 @@ static void k3sm_interconnect_pin_failed(int err) {
  * then reaches that same wildcard listener, which 127.0.0.1 reached as well.
  *
  * THE PROBE. "Bound to exactly <pod ip>:<port>" is read by binding a throwaway
- * socket of the caller's SO_TYPE to that address WITH SO_REUSEADDR AND
- * SO_REUSEPORT and closing it. Measured on Darwin: that bind fails with
- * EADDRINUSE against a socket bound to that exact address without SO_REUSEPORT
- * (TCP and UDP alike, with or without the holder's own SO_REUSEADDR), and
- * succeeds against a wildcard listener on the port and against a socket of the
- * other type. It also succeeds against the port's TIME_WAIT (measured with
- * SO_REUSEADDR alone, which is what grants it). A v4-mapped AF_INET6 holder (the Go dual-stack listener the bind rung rewrites to
- * ::ffff:<pod ip>) is checked with a second, AF_INET6 probe. Any probe failure
- * other than EADDRINUSE (a pod without the network grant gets EPERM) answers
- * "not held", so the dial passes through.
+ * socket of the caller's SO_TYPE to that address WITH SO_REUSEADDR and
+ * closing it. Measured on Darwin: with SO_REUSEADDR the probe bind fails with
+ * EADDRINUSE against a socket bound to that exact address (TCP and UDP alike,
+ * whatever reuse options the holder set, SO_REUSEPORT included), and succeeds
+ * against a wildcard listener on the port, against the port's TIME_WAIT, and
+ * against a socket of the other type. A v4-mapped AF_INET6 holder (the Go
+ * dual-stack listener the bind rung rewrites to ::ffff:<pod ip>) is checked
+ * with a second, AF_INET6 probe. Any probe failure other than EADDRINUSE (a
+ * pod without the network grant gets EPERM) answers "not held", so the dial
+ * passes through.
  *
- * SO_REUSEPORT is there for the OTHER PROBES. Two dials to one port probe the
- * same address at the same time, and with SO_REUSEADDR alone each probe read
- * the other as a listener: the dial was then moved to an address where nothing
- * listens, and failed. With SO_REUSEPORT on both, the probes coexist. If the
- * option cannot be set, the answer is "not held"; a probe without it is never
- * made, because it would bring that misreading back.
+ * The probe must NOT set SO_REUSEPORT. That would let probes coexist, but it
+ * would also hide every listener that set the option (some servers do by
+ * default), and, measured, a probe bound beside such a listener takes its
+ * traffic.
  *
- * This relies on every process of the pod running as ONE uid. XNU refuses a
- * specific bind on a port another uid holds, whatever options are set, so the
- * probes of two uids would still read each other as held.
+ * THE GUARD. A probe is itself a socket bound to the address, so two dials that
+ * probe one port at once would each read the other as a listener and be moved
+ * to an address where nothing listens. Probes are therefore serialized:
+ *   - across the pod by a guard socket, a UDP socket bound WITHOUT any reuse
+ *     option to <pod ip>:K3SM_PROBE_GUARD_PORT. The kernel gives it to one
+ *     process at a time, and releases it when the holder closes it or dies;
+ *   - across the threads of one process by k3sm_probe_mu, which also keeps a
+ *     fork() from copying the guard into a child.
+ * Both waits share one budget, K3SM_PROBE_WAIT_NS. Under the guard, two
+ * EADDRINUSE in a row read as held; the second probe is there because a
+ * process that gave up waiting, or one with an older shim, probes unguarded.
  *
- * KNOWN LIMIT: SO_REUSEPORT LISTENERS. A probe also coexists with a real
- * listener that set SO_REUSEPORT. One in the dialling process (or inherited by
- * a fork without exec) is found through the record the bind rung keeps (see THE
- * SO_REUSEPORT RECORD above). One in ANOTHER process of the pod, or carried
- * across an exec, is NOT found, so a loopback dial to it passes through and is
- * refused unless the host listens there; dial the pod address instead. The
- * K3SM_BIND_DEBUG line "caller set SO_REUSEPORT" names such a socket at its
- * bind. Worse, while a probe is bound beside such a listener the kernel hands
- * new traffic for the address to the probe, the newest socket: measured, a SYN
- * is dropped (the client's retransmission recovers it) and a datagram is lost.
+ * WITHOUT THE GUARD one EADDRINUSE proves nothing, so the address is probed up
+ * to K3SM_PROBE_UNGUARDED_TRIES times with random gaps. One successful bind
+ * proves that nothing holds it; only a full run of EADDRINUSE reads as held.
  *
- * The probe holds the address for the length of one bind() and close(). A
- * server binding that exact address in that window gets EADDRINUSE unless it
- * set SO_REUSEPORT itself (the exact-address refusal is symmetric). The window
- * is microseconds, but a sidecar polling localhost while its server starts can
- * hit it. A fork() on another thread in that window copies the probe into the
- * child. Close-on-exec limits that but does not prevent it: it is set by a
- * separate fcntl() after socket(), so a fork between the two copies a socket
- * without it, and it acts only at exec, so a child that never execs keeps the
- * address bound until it exits.
+ * A guard that stays taken for a whole wait starts a back-off: for
+ * K3SM_PROBE_BACKOFF_NS each dial tries the guard once and does not wait, so a
+ * guard port lost for good costs the wait once per back-off, not once per
+ * dial. A try that succeeds ends the back-off at once: the port was only busy,
+ * and a process that kept probing unguarded would mislead the guarded ones.
+ *
+ * All signals are blocked and cancellation is disabled from the lock to the
+ * unlock, so no handler or cancel can leave the guard bound.
+ *
+ * KNOWN LIMITS:
+ *   - It is not exact. A dial that runs out of budget probes unguarded, and can
+ *     still misread a run of other probes as a listener, or cause a guarded
+ *     dial to. This needs many dials at once from several processes.
+ *   - posix_spawn(), vfork() and a raw fork run no atfork handler. One that
+ *     lands between the guard's socket() and its fcntl() hands the child a
+ *     guard without close-on-exec, which it keeps until it exits; one that
+ *     lands later hands over a guard that closes at exec. Until then every dial
+ *     of the pod probes unguarded. The same holds for a fork() while a thread
+ *     that could not get k3sm_probe_mu probes: its child keeps the PROBE, and
+ *     the probed port reads as held for as long.
+ *   - A wildcard UDP socket on the guard port anywhere on the host, or an
+ *     application using <pod ip>:K3SM_PROBE_GUARD_PORT over UDP, disables the
+ *     guard, and dials fall back to repeated probing.
+ *   - An application binding that UDP port in the microseconds a guard is up
+ *     gets EADDRINUSE. So does a server binding <pod ip>:<port> while a probe
+ *     of it is up, whatever reuse options it sets; a sidecar that polls
+ *     localhost while its server starts can hit that.
+ *   - A process stopped while it holds the guard keeps it until it continues.
+ *   - Loopback dials of one pod wait for each other, and so does each
+ *     unconnected loopback sendto().
  *
  * A moved TCP dial is source-pinned to the pod address (the pinning rung
  * below), so a host service it reaches sees the pod IP as the peer, not
@@ -2433,8 +2324,62 @@ static void k3sm_interconnect_pin_failed(int err) {
  * and is unaffected).
  */
 
+/*
+ * K3SM_PROBE_GUARD_PORT is the UDP port of the guard socket. Every shim of a pod
+ * must use the same one. 48321 is in the registered range (1024-49151), so it is
+ * outside Darwin's ephemeral range (49152-65535) and the NodePort range
+ * (30000-32767), and /etc/services assigns it to nothing.
+ * ../pkg/podnet TestLoopbackProbeConcurrentDials reads it from this line.
+ */
+#define K3SM_PROBE_GUARD_PORT 48321
+
+/*
+ * The one budget for the mutex and the guard together. A model of this protocol
+ * with 4 processes dialling without pause misread 0.9% of the dials at 2 ms and
+ * 0.02% at 10 ms: a shorter wait sends more dials down the unguarded path, and
+ * those mislead the guarded ones.
+ */
+#define K3SM_PROBE_WAIT_NS 10000000ull
+#define K3SM_PROBE_BACKOFF_NS 2000000000ull
+#define K3SM_PROBE_YIELDS 5          /* waits that only yield, before any sleep */
+#define K3SM_PROBE_GUARDED_TRIES 2
+#define K3SM_PROBE_UNGUARDED_TRIES 4
+
+/* Until when (k3sm_probe_now) a dial tries the guard once instead of waiting. */
+static uint64_t k3sm_probe_no_wait_until;
+
+static uint64_t k3sm_probe_now(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+/* k3sm_probe_pause sleeps 50 to 200 microseconds. The length is mixed from the
+ * clock, the process and the thread's stack, so two waiters do not stay in step
+ * and no generator state is shared. */
+static void k3sm_probe_pause(void) {
+    struct timespec ts = {0, 0};
+    uint64_t x = k3sm_probe_now() ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)&ts;
+    x *= 0x9e3779b97f4a7c15ull;
+    ts.tv_nsec = 50000 + (long)((x >> 33) % 150001u);
+    (void)nanosleep(&ts, NULL);
+}
+
+/* k3sm_probe_wait is one step of a bounded wait: a yield for the first few, then
+ * a pause. It reports 0, without waiting, once deadline has passed. */
+static int k3sm_probe_wait(int *tries, uint64_t deadline) {
+    if (k3sm_probe_now() >= deadline) {
+        return 0;
+    }
+    if (*tries < K3SM_PROBE_YIELDS) {
+        (*tries)++;
+        (void)sched_yield();
+    } else {
+        k3sm_probe_pause();
+    }
+    return 1;
+}
+
 /* k3sm_probe_bound reports whether a socket of type is bound to exactly sa
- * without SO_REUSEPORT (see THE PROBE above for why such a holder is skipped).
+ * right now, by a listener or by another probe (see THE GUARD above).
  * errno is preserved, so a caller's later trace and real call see their own. */
 static int k3sm_probe_bound(int type, const struct sockaddr *sa, socklen_t salen) {
     int saved = errno;
@@ -2444,12 +2389,6 @@ static int k3sm_probe_bound(int type, const struct sockaddr *sa, socklen_t salen
         (void)fcntl(p, F_SETFD, FD_CLOEXEC);
         int one = 1;
         (void)setsockopt(p, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        if (setsockopt(p, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) != 0) {
-            /* Without it a concurrent probe would read as a listener. */
-            close(p);
-            errno = saved;
-            return 0;
-        }
         if (sa->sa_family == AF_INET6) {
             int zero = 0;
             (void)setsockopt(p, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
@@ -2463,9 +2402,82 @@ static int k3sm_probe_bound(int type, const struct sockaddr *sa, socklen_t salen
     return held;
 }
 
+/* k3sm_probe_held probes sa up to tries times, with a random gap in between when
+ * gaps is set, and reports whether EVERY probe found it bound. */
+static int k3sm_probe_held(int type, const struct sockaddr *sa, socklen_t salen, int tries, int gaps) {
+    for (int i = 0; i < tries; i++) {
+        if (i > 0 && gaps) {
+            k3sm_probe_pause();
+        }
+        if (!k3sm_probe_bound(type, sa, salen)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* k3sm_probe_lock takes k3sm_probe_mu before deadline and reports whether it
+ * did. It never blocks on the mutex, so a handler that dials while its thread
+ * is inside fork() gives up instead of deadlocking. */
+static int k3sm_probe_lock(uint64_t deadline) {
+    int tries = 0;
+    while (pthread_mutex_trylock(&k3sm_probe_mu) != 0) {
+        if (!k3sm_probe_wait(&tries, deadline)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* k3sm_guard_try binds the guard once. It returns the socket, or -1 and errno. */
+static int k3sm_guard_try(void) {
+    int g = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g < 0) {
+        return -1;
+    }
+    (void)fcntl(g, F_SETFD, FD_CLOEXEC);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_len = (unsigned char)sizeof sa;
+    sa.sin_port = htons(K3SM_PROBE_GUARD_PORT);
+    sa.sin_addr = k3sm_bind_cfg.podip;
+    if (bind(g, (const struct sockaddr *)&sa, (socklen_t)sizeof sa) != 0) {
+        int err = errno;
+        close(g);
+        errno = err;
+        return -1;
+    }
+    return g;
+}
+
+/* k3sm_guard_take returns the guard socket, or -1 when it could not be bound
+ * before deadline. Only EADDRINUSE is waited for. *timedout reports that this
+ * call waited in vain and started a back-off. */
+static int k3sm_guard_take(uint64_t deadline, int *timedout) {
+    int wait = k3sm_probe_now() >= __atomic_load_n(&k3sm_probe_no_wait_until, __ATOMIC_RELAXED);
+    int tries = 0;
+    for (;;) {
+        int g = k3sm_guard_try();
+        if (g >= 0) {
+            __atomic_store_n(&k3sm_probe_no_wait_until, 0, __ATOMIC_RELAXED);
+            return g;
+        }
+        if (errno != EADDRINUSE || !wait) {
+            return -1;
+        }
+        if (!k3sm_probe_wait(&tries, deadline)) {
+            __atomic_store_n(&k3sm_probe_no_wait_until, k3sm_probe_now() + K3SM_PROBE_BACKOFF_NS,
+                             __ATOMIC_RELAXED);
+            *timedout = 1;
+            return -1;
+        }
+    }
+}
+
 /* k3sm_pod_holds_port reports whether this pod has a socket of fd's type bound
- * to <pod ip>:port, as a v4 socket or as a v4-mapped v6 one. A SO_REUSEPORT
- * socket counts only when this process holds it. */
+ * to <pod ip>:port, as a v4 socket or as a v4-mapped v6 one. errno, the signal
+ * mask and the cancel state are left as they were. */
 static int k3sm_pod_holds_port(int fd, unsigned port) {
     int type = 0;
     socklen_t tl = (socklen_t)sizeof type;
@@ -2475,12 +2487,11 @@ static int k3sm_pod_holds_port(int fd, unsigned port) {
         errno = saved;
         return 0;
     }
-    /* This process's own SO_REUSEPORT sockets first: the probe cannot see them,
-     * and not probing keeps the probe from taking their traffic. */
-    int own = k3sm_own_fd_holds(type, port);
     errno = saved;
-    if (own) {
-        return 1;
+    if (type == SOCK_DGRAM && port == K3SM_PROBE_GUARD_PORT) {
+        /* A guard, this pod's own included, would read as the holder. */
+        k3sm_bind_trace("fd=%d UDP port %u is the probe guard -> not probed", fd, port);
+        return 0;
     }
     struct sockaddr_in in4;
     memset(&in4, 0, sizeof in4);
@@ -2488,9 +2499,6 @@ static int k3sm_pod_holds_port(int fd, unsigned port) {
     in4.sin_len = (unsigned char)sizeof in4;
     in4.sin_port = htons((uint16_t)port);
     in4.sin_addr = k3sm_bind_cfg.podip;
-    if (k3sm_probe_bound(type, (const struct sockaddr *)&in4, (socklen_t)sizeof in4)) {
-        return 1;
-    }
     struct sockaddr_in6 in6;
     memset(&in6, 0, sizeof in6);
     in6.sin6_family = AF_INET6;
@@ -2499,7 +2507,37 @@ static int k3sm_pod_holds_port(int fd, unsigned port) {
     in6.sin6_addr.s6_addr[10] = 0xff;
     in6.sin6_addr.s6_addr[11] = 0xff;
     memcpy(&in6.sin6_addr.s6_addr[12], &k3sm_bind_cfg.podip, sizeof k3sm_bind_cfg.podip);
-    return k3sm_probe_bound(type, (const struct sockaddr *)&in6, (socklen_t)sizeof in6);
+
+    int cancel = 0;
+    sigset_t all, mask;
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel);
+    sigfillset(&all);
+    (void)pthread_sigmask(SIG_BLOCK, &all, &mask);
+
+    const uint64_t deadline = k3sm_probe_now() + K3SM_PROBE_WAIT_NS;
+    int timedout = 0;
+    int locked = k3sm_probe_lock(deadline);
+    int guard = locked ? k3sm_guard_take(deadline, &timedout) : -1;
+    int tries = guard >= 0 ? K3SM_PROBE_GUARDED_TRIES : K3SM_PROBE_UNGUARDED_TRIES;
+    int held =
+        k3sm_probe_held(type, (const struct sockaddr *)&in4, (socklen_t)sizeof in4, tries, guard < 0) ||
+        k3sm_probe_held(type, (const struct sockaddr *)&in6, (socklen_t)sizeof in6, tries, guard < 0);
+    if (guard >= 0) {
+        close(guard);
+    }
+    if (locked) {
+        (void)pthread_mutex_unlock(&k3sm_probe_mu);
+    }
+
+    (void)pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    (void)pthread_setcancelstate(cancel, &cancel);
+    if (timedout) {
+        k3sm_bind_trace("probe guard %s:%d stayed busy: probing without it, no wait for it for %llu ms",
+                        k3sm_bind_cfg.podip_s, K3SM_PROBE_GUARD_PORT,
+                        (unsigned long long)(K3SM_PROBE_BACKOFF_NS / 1000000u));
+    }
+    errno = saved;
+    return held;
 }
 
 /* k3sm_is_loopback6 reports ::1 and ::ffff:127.0.0.0/104. */
