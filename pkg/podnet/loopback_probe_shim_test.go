@@ -22,10 +22,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,16 +34,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // probePodIP stands for the pod address. 127.0.0.1 exists on every host, so the
 // test needs no alias and no root; the "loopback" the pod dials is then ::1.
 const probePodIP = "127.0.0.1"
-
-// probeLoopback is the address the pod dials and this process listens on.
-const probeLoopback = "::1"
 
 // probeCaseTimeout only bounds a hung harness; no case waits for it.
 const probeCaseTimeout = 2 * time.Minute
@@ -53,12 +46,15 @@ const probeCaseTimeout = 2 * time.Minute
 // TestLoopbackProbeConcurrentDials is the gate for the loopback rung's probe:
 // dials to loopback must not take each other's probes for a listener, and must
 // still find every real one. It builds the REAL shim with hack/build-shim.sh
-// and injects it into a C dialler.
+// and injects it into a C dialler. Every socket of the test lives in that C
+// program (testdata/probecases.c), which also plays the processes around the
+// pod; this file opens none.
 //
-// K3SM_POD_IP is 127.0.0.1, this process listens on [::1]:P, and the dialler
-// dials [::1]:P from dual-stack sockets. The shim then probes 127.0.0.1:P: a
-// dial it passes through reaches the listener, and a dial it moves goes to
-// 127.0.0.1:P, where nothing listens unless the case put a listener there.
+// K3SM_POD_IP is 127.0.0.1, a server process without the shim listens on
+// [::1]:P, and the dialler dials [::1]:P from dual-stack sockets. The shim then
+// probes 127.0.0.1:P: a dial it passes through reaches the listener, and a dial
+// it moves goes to 127.0.0.1:P, where nothing listens unless the case put a
+// listener there.
 //
 // The "nobody holds" cases carry a proof by rate. No socket arrangement makes an
 // unserialized probe fail every time, because what it misreads is another probe
@@ -74,7 +70,7 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 		network         string
 		onGuardPort     bool     // dial the guard port itself, with a foreign socket on it
 		guardTaken      bool     // a foreign socket holds the guard port for the whole case
-		other           string   // a listener of this process, which has no shim: plain or reuseport
+		other           string   // a listener of the server process, which has no shim: plain or reuseport
 		own             []string // a listener of the dialler: kind, address
 		procs           int
 		threads, rounds int
@@ -113,27 +109,17 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 			if tc.guardTaken || tc.onGuardPort || tc.forks > 0 {
 				guard = probeGuardPort(t)
 			}
+			serverPort, heldGuard, other := 0, 0, tc.other
 			if tc.guardTaken || tc.onGuardPort {
-				holdProbeGuard(t, guard)
+				heldGuard = guard
 			}
-			var port int
 			if tc.onGuardPort {
-				port = guard
-				l, err := openProbeListener(t, tc.network, probeLoopback, port, false)
-				if err != nil {
-					t.Fatalf("listen on the guard port on ::1: %v", err)
-				}
-				l.start(t)
-			} else {
-				port = listenProbeLoopback(t, tc.network)
+				serverPort = guard
 			}
-			if tc.other != "" {
-				l, err := openProbeListener(t, tc.network, probePodIP, port, tc.other == "reuseport")
-				if err != nil {
-					t.Fatalf("listen on %s:%d: %v", probePodIP, port, err)
-				}
-				l.start(t)
+			if other == "" {
+				other = "none"
 			}
+			port := startProbeServer(t, harness, tc.network, serverPort, other, heldGuard)
 
 			dials := tc.threads*tc.rounds + tc.forks
 			maxFail := 0
@@ -159,7 +145,7 @@ func TestLoopbackProbeConcurrentDials(t *testing.T) {
 				}
 				if failed > maxFail || wrong != 0 || right+failed != dials {
 					t.Errorf("dialler %d: %d of %d dials reached the right listener, %d the wrong one, %d failed (first: %v); at most %d may fail",
-						i, right, dials, wrong, failed, unix.Errno(errno), maxFail)
+						i, right, dials, wrong, failed, syscall.Errno(errno), maxFail)
 				}
 				if leak != 0 {
 					t.Errorf("dialler %d: a forked child holds the guard port", i)
@@ -188,31 +174,6 @@ func probeGuardPort(t *testing.T) int {
 		t.Fatalf("K3SM_PROBE_GUARD_PORT: %v", err)
 	}
 	return port
-}
-
-// holdProbeGuard keeps the guard port bound on probePodIP until the test ends.
-// Another run on this host may hold it for a moment, so it retries for a while.
-func holdProbeGuard(t *testing.T, port int) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		c, err := net.ListenPacket("udp4", net.JoinHostPort(probePodIP, strconv.Itoa(port)))
-		if err == nil {
-			t.Cleanup(func() { _ = c.Close() })
-			return
-		}
-		if !errors.Is(err, unix.EADDRINUSE) {
-			t.Fatalf("hold the guard port: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("the guard port stayed taken: %v", err)
-		case <-tick.C:
-		}
-	}
 }
 
 // buildProbeHarness builds the shim and the dialler, and returns their paths. It
@@ -250,103 +211,48 @@ func buildProbeHarness(t *testing.T) (dylib, harness string) {
 	return filepath.Join(work, "libk3sm_getaddrinfo_shim.dylib"), harness
 }
 
-// probeListener is a listener of this process. A TCP connection is accepted and
-// closed; a datagram is echoed.
-type probeListener struct {
-	io.Closer
-	port  int
-	serve func() // returns once the listener is closed
-}
-
-// openProbeListener binds host:port (0 for a kernel-assigned port) for network,
-// with SO_REUSEPORT when reuseport is set.
-func openProbeListener(t *testing.T, network, host string, port int, reuseport bool) (*probeListener, error) {
+// startProbeServer runs the C server role, without the shim, until the test ends
+// and returns the port it listens on at [::1]. port 0 lets it choose one; other
+// says what listens on probePodIP beside it; guard, when not 0, is held there.
+func startProbeServer(t *testing.T, harness, network string, port int, other string, guard int) int {
 	t.Helper()
-	family := "4"
-	if strings.Contains(host, ":") {
-		family = "6"
-	}
-	var lc net.ListenConfig
-	if reuseport {
-		lc.Control = func(_, _ string, c syscall.RawConn) error {
-			var optErr error
-			if err := c.Control(func(fd uintptr) {
-				optErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-			}); err != nil {
-				return err
-			}
-			return optErr
-		}
-	}
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	if network == "udp" {
-		c, err := lc.ListenPacket(t.Context(), network+family, addr)
-		if err != nil {
-			return nil, err
-		}
-		return &probeListener{Closer: c, port: c.LocalAddr().(*net.UDPAddr).Port, serve: func() {
-			buf := make([]byte, 16)
-			for {
-				n, from, err := c.ReadFrom(buf)
-				if errors.Is(err, net.ErrClosed) {
-					return
-				}
-				if err == nil {
-					_, _ = c.WriteTo(buf[:n], from) // a lost echo fails the dialler's own check
-				}
-			}
-		}}, nil
-	}
-	l, err := lc.Listen(t.Context(), network+family, addr)
+	// Not t.Context(): that one ends before the cleanup below, and would kill the
+	// server instead of letting it exit.
+	ctx, cancel := context.WithTimeout(context.Background(), probeCaseTimeout)
+	cmd := exec.CommandContext(ctx, harness, "serve", network, strconv.Itoa(port), other, strconv.Itoa(guard))
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		cancel()
+		t.Fatalf("server stdin: %v", err)
 	}
-	return &probeListener{Closer: l, port: l.Addr().(*net.TCPAddr).Port, serve: func() {
-		for {
-			c, err := l.Accept()
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			if err == nil {
-				_ = c.Close()
-			}
-		}
-	}}, nil
-}
-
-// start serves l until the test ends.
-func (l *probeListener) start(t *testing.T) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		l.serve()
-	}()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		t.Fatalf("server stdout: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("start the server: %v", err)
+	}
 	t.Cleanup(func() {
-		_ = l.Close()
-		<-done
+		defer cancel()
+		_ = stdin.Close() // end-of-file tells the server to exit
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("server: %v\nstderr:\n%s", err, stderr.String())
+		}
 	})
-}
-
-// listenProbeLoopback serves network on [::1] at a kernel-assigned port that is
-// free on probePodIP too, and returns the port.
-func listenProbeLoopback(t *testing.T, network string) int {
-	t.Helper()
-	const attempts = 50
-	for range attempts {
-		l, err := openProbeListener(t, network, probeLoopback, 0, false)
-		if err != nil {
-			t.Fatalf("listen on ::1: %v", err)
-		}
-		if free, err := openProbeListener(t, network, probePodIP, l.port, false); err == nil {
-			_ = free.Close()
-			l.start(t)
-			return l.port
-		}
-		_ = l.Close()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("the server is not ready: %q, %v", line, err)
 	}
-	t.Fatalf("no port free on both ::1 and %s in %d attempts", probePodIP, attempts)
-	return 0
+	var got int
+	if _, err := fmt.Sscanf(line, "READY %d", &got); err != nil {
+		t.Fatalf("the server printed %q: %v", line, err)
+	}
+	return got
 }
 
 // probeRun is what one dialler reported.

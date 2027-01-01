@@ -15,12 +15,22 @@
  */
 
 /*
- * probecases: the dialler for TestLoopbackProbeConcurrentDials. It runs with
- * the shim injected and K3SM_POD_IP=127.0.0.1, and dials [::1]:<port> from
- * dual-stack sockets. The Go test listens on [::1]:<port>, so a dial the shim
- * leaves alone reaches that listener, and a dial the shim moves goes to
- * 127.0.0.1:<port>, where nothing listens unless a case puts something there.
- * The two are told apart by getpeername(): ::1 or ::ffff:127.0.0.1.
+ * probecases: both ends of TestLoopbackProbeConcurrentDials. The Go test opens
+ * no socket; it runs this program in two roles.
+ *
+ * The DIALLER runs with the shim injected and K3SM_POD_IP=127.0.0.1, and dials
+ * [::1]:<port> from dual-stack sockets. The SERVER runs without the shim and
+ * listens on [::1]:<port>, so a dial the shim leaves alone reaches it there, and
+ * a dial the shim moves goes to 127.0.0.1:<port>, where nothing listens unless a
+ * case puts something there. The two are told apart by getpeername(): ::1 or
+ * ::ffff:127.0.0.1.
+ *
+ * usage: probecases serve <tcp|udp> <port> <none|plain|reuseport> <guard-port>
+ *   port        0 picks one that is free on ::1 and on 127.0.0.1
+ *   none|...    what else listens, on 127.0.0.1:<port>: nothing, a listener, or
+ *               one with SO_REUSEPORT
+ *   guard-port  held on 127.0.0.1 over udp until the end; 0 holds nothing
+ * It prints "READY <port>" and serves until end-of-file on stdin.
  *
  * usage: probecases <tcp|udp> <port> <threads> <rounds> <maxfail> <forks> <guard-port> [<own> <address>]
  *   maxfail     a thread stops once more dials than this failed, so a broken
@@ -58,6 +68,7 @@
 #include <unistd.h>
 
 #define MAX_THREADS 64
+#define GUARD_TRIES 1000 /* 10 ms apart: another run on this host may hold the guard */
 #define WAIT_MS 5000 /* the bound on one poll; a good dial needs microseconds */
 
 enum { DIAL_FAIL = 0, DIAL_LOOP, DIAL_POD };
@@ -213,7 +224,7 @@ static void *dialler(void *arg) {
     return NULL;
 }
 
-/* serve answers on the pod listener until the process exits. */
+/* serve answers on the listener *arg until the process exits. */
 static void *serve(void *arg) {
     int s = *(int *)arg;
     for (;;) {
@@ -239,10 +250,22 @@ static void *serve(void *arg) {
     return NULL;
 }
 
-/* bind_own opens this process's own socket at addr:g_port. */
-static int bind_own(const char *addr, int reuseport) {
+/* answer serves the bound socket *fd on a thread of its own. */
+static void answer(int *fd) {
+    if (g_type == SOCK_STREAM && listen(*fd, 128) != 0) {
+        die("listen");
+    }
+    pthread_t t;
+    if (pthread_create(&t, NULL, serve, fd) != 0) {
+        die("pthread_create");
+    }
+}
+
+/* open_at binds a socket of type to addr:port. It returns -1 and the errno of
+ * bind() when that fails; any other failure ends the process. */
+static int open_at(int type, const char *addr, int port, int reuseport) {
     int v6 = strchr(addr, ':') != NULL;
-    int s = socket(v6 ? AF_INET6 : AF_INET, g_type, 0);
+    int s = socket(v6 ? AF_INET6 : AF_INET, type, 0);
     if (s < 0) {
         die("socket");
     }
@@ -258,7 +281,7 @@ static int bind_own(const char *addr, int reuseport) {
         memset(&sa, 0, sizeof sa);
         sa.sin6_family = AF_INET6;
         sa.sin6_len = sizeof sa;
-        sa.sin6_port = htons((unsigned short)g_port);
+        sa.sin6_port = htons((unsigned short)port);
         if (inet_pton(AF_INET6, addr, &sa.sin6_addr) != 1) {
             die("address");
         }
@@ -268,16 +291,85 @@ static int bind_own(const char *addr, int reuseport) {
         memset(&sa, 0, sizeof sa);
         sa.sin_family = AF_INET;
         sa.sin_len = sizeof sa;
-        sa.sin_port = htons((unsigned short)g_port);
+        sa.sin_port = htons((unsigned short)port);
         if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) {
             die("address");
         }
         rc = bind(s, (struct sockaddr *)&sa, sizeof sa);
     }
     if (rc != 0) {
-        die("bind");
+        int err = errno;
+        close(s);
+        errno = err;
+        return -1;
     }
     return s;
+}
+
+/* wait_for_eof returns at end-of-file on stdin. */
+static void wait_for_eof(void) {
+    char b;
+    ssize_t n;
+    do {
+        n = read(STDIN_FILENO, &b, 1);
+    } while (n > 0 || (n < 0 && errno == EINTR));
+}
+
+/* open_loopback binds [::1] at a kernel-assigned port that is free on 127.0.0.1
+ * too, and stores the port. */
+static int open_loopback(int *port) {
+    for (int i = 0; i < 50; i++) {
+        int s = open_at(g_type, "::1", 0, 0);
+        struct sockaddr_in6 sa;
+        socklen_t sl = sizeof sa;
+        if (s < 0 || getsockname(s, (struct sockaddr *)&sa, &sl) != 0) {
+            die("listen on ::1");
+        }
+        *port = ntohs(sa.sin6_port);
+        int f = open_at(g_type, "127.0.0.1", *port, 0);
+        if (f >= 0) {
+            close(f);
+            return s;
+        }
+        close(s);
+    }
+    die("no port is free on both ::1 and 127.0.0.1");
+    return -1;
+}
+
+/* serve_main is the SERVER role; see the top of the file for its arguments. */
+static int serve_main(char **argv) {
+    static int loop_fd, pod_fd;
+    if (shim_loaded()) {
+        fprintf(stderr, "probecases: the server must run without the shim\n");
+        return 2;
+    }
+    g_type = strcmp(argv[2], "udp") == 0 ? SOCK_DGRAM : SOCK_STREAM;
+    int port = atoi(argv[3]), guard_port = atoi(argv[5]);
+    if (guard_port != 0) {
+        for (int i = 0; open_at(SOCK_DGRAM, "127.0.0.1", guard_port, 0) < 0; i++) {
+            if (errno != EADDRINUSE || i >= GUARD_TRIES) {
+                die("hold the guard port");
+            }
+            (void)poll(NULL, 0, 10);
+        }
+    }
+    loop_fd = port == 0 ? open_loopback(&port) : open_at(g_type, "::1", port, 0);
+    if (loop_fd < 0) {
+        die("listen on ::1");
+    }
+    answer(&loop_fd);
+    if (strcmp(argv[4], "none") != 0) {
+        pod_fd = open_at(g_type, "127.0.0.1", port, strcmp(argv[4], "reuseport") == 0);
+        if (pod_fd < 0) {
+            die("listen on 127.0.0.1");
+        }
+        answer(&pod_fd);
+    }
+    printf("READY %d\n", port);
+    fflush(stdout);
+    wait_for_eof();
+    return 0;
 }
 
 /* fork_children forks n children while the threads dial. Each dials once, writes
@@ -324,9 +416,13 @@ static int guard_leaked(int port) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 6 && strcmp(argv[1], "serve") == 0) {
+        return serve_main(argv);
+    }
     if (argc != 8 && argc != 10) {
         fprintf(stderr, "usage: probecases <tcp|udp> <port> <threads> <rounds> <maxfail> <forks> "
-                        "<guard-port> [<own> <address>]\n");
+                        "<guard-port> [<own> <address>]\n"
+                        "       probecases serve <tcp|udp> <port> <none|plain|reuseport> <guard-port>\n");
         return 2;
     }
     if (!shim_loaded()) {
@@ -347,14 +443,11 @@ int main(int argc, char **argv) {
 
     static int own_fd;
     if (argc == 10) {
-        own_fd = bind_own(argv[9], strcmp(argv[8], "reuseport") == 0);
-        if (g_type == SOCK_STREAM && listen(own_fd, 128) != 0) {
-            die("listen");
+        own_fd = open_at(g_type, argv[9], g_port, strcmp(argv[8], "reuseport") == 0);
+        if (own_fd < 0) {
+            die("bind");
         }
-        pthread_t srv;
-        if (pthread_create(&srv, NULL, serve, &own_fd) != 0) {
-            die("pthread_create");
-        }
+        answer(&own_fd);
     }
     int hold[2], results[2];
     if (pipe(hold) != 0 || pipe(results) != 0) {
@@ -376,11 +469,7 @@ int main(int argc, char **argv) {
 
     printf("READY\n");
     fflush(stdout);
-    char b;
-    ssize_t n;
-    do {
-        n = read(STDIN_FILENO, &b, 1);
-    } while (n > 0 || (n < 0 && errno == EINTR));
+    wait_for_eof();
 
     pthread_mutex_lock(&g_mu);
     g_go = 1;
