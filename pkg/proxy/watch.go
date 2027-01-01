@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,7 +41,9 @@ import (
 // Proxy.reconcileServicePort, which routes it to its single per-VIP worker. The informers' shared
 // cache makes the recompute cheap; event ordering is irrelevant because every
 // recompute derives the FULL desired state from the caches rather than applying a
-// delta.
+// delta. An update also settles what the OLD object named and the new one does
+// not: the ports a Service no longer has are torn down (onServiceUpdate), and the
+// Service an EndpointSlice was relabeled away from is recomputed (onSliceUpdate).
 //
 // That last property only holds if a recompute's snapshot cannot be overtaken by
 // an older one — see reconcileMu, which is what makes it true.
@@ -49,7 +52,8 @@ import (
 // is not re-derived by the informers themselves. The anti-entropy pass
 // (WithAntiEntropyInterval) is the backstop: it compares an uncached LIST against
 // the store, repairs a diverging Service from the live objects, and replaces the
-// informers so the store converges.
+// informers so the store converges. A pass that finds the two in agreement also
+// removes routing-table keys no Service in the store explains (dropUnexplained).
 type Watcher struct {
 	proxy  *Proxy
 	client kubernetes.Interface
@@ -142,6 +146,12 @@ type Watcher struct {
 	//
 	// The anti-entropy repair and the post-relist reconcile take the same stripe,
 	// so they too deliver a whole Service's snapshot without being interleaved.
+	//
+	// The Service object is part of the snapshot: a reconcile not handed the object
+	// by its own event reads it from the store under the stripe (reconcileStored).
+	// One read before the lock could predate a Service update whose handler has
+	// already torn a removed port down, and delivering it would open that port
+	// again with nothing left to close it.
 	//
 	// Striping bounds the contention: only Services that hash together wait on each
 	// other. The lock is held across reconcileServicePort, whose sole blocking
@@ -290,8 +300,8 @@ func (w *Watcher) setSynced(v bool) {
 // applyStore reconciles every Service in set's store and waits until the proxy's
 // workers have installed the result. It reports false if ctx ended first.
 func (w *Watcher) applyStore(ctx context.Context, set *informerSet) bool {
-	for _, svc := range storeView(set).svcs {
-		w.reconcileService(svc)
+	for key := range storeView(set).svcs {
+		w.reconcileStored(key)
 	}
 	if w.proxy == nil {
 		return ctx.Err() == nil
@@ -304,22 +314,25 @@ func (w *Watcher) applyStore(ctx context.Context, set *informerSet) bool {
 // relist stays silent until it is swapped in (relist then reconciles everything
 // from it), and a retired set's late events are dropped.
 func (w *Watcher) addHandlers(set *informerSet) error {
-	// gated runs fn only while set is current, holding swapMu shared for the whole
-	// delivery so relist cannot swap mid-event (see swapMu).
-	gated := func(fn func(any)) func(any) {
-		return func(obj any) {
+	// gated and gatedUpdate run fn only while set is current, holding swapMu shared
+	// for the whole delivery so relist cannot swap mid-event (see swapMu).
+	gatedUpdate := func(fn func(oldObj, obj any)) func(oldObj, obj any) {
+		return func(oldObj, obj any) {
 			w.swapMu.RLock()
 			defer w.swapMu.RUnlock()
 			if w.informers() == set {
-				fn(obj)
+				fn(oldObj, obj)
 			}
 		}
 	}
-	onService, onServiceDelete := gated(w.onService), gated(w.onServiceDelete)
+	gated := func(fn func(any)) func(any) {
+		run := gatedUpdate(func(_, obj any) { fn(obj) })
+		return func(obj any) { run(nil, obj) }
+	}
 	svcHandler := cache.ResourceEventHandlerFuncs{
-		AddFunc:    onService,
-		UpdateFunc: func(_, obj any) { onService(obj) },
-		DeleteFunc: onServiceDelete,
+		AddFunc:    gated(w.onService),
+		UpdateFunc: gatedUpdate(w.onServiceUpdate),
+		DeleteFunc: gated(w.onServiceDelete),
 	}
 	if _, err := set.svcs.AddEventHandler(svcHandler); err != nil {
 		return fmt.Errorf("add service handler: %w", err)
@@ -328,7 +341,7 @@ func (w *Watcher) addHandlers(set *informerSet) error {
 	onSlice := gated(w.onSlice)
 	sliceHandler := cache.ResourceEventHandlerFuncs{
 		AddFunc:    onSlice,
-		UpdateFunc: func(_, obj any) { onSlice(obj) },
+		UpdateFunc: gatedUpdate(w.onSliceUpdate),
 		DeleteFunc: onSlice,
 	}
 	if _, err := set.slices.AddEventHandler(sliceHandler); err != nil {
@@ -349,6 +362,73 @@ func (w *Watcher) onService(obj any) {
 	}
 	w.warnExternalLocal(svc)
 	w.reconcileService(svc)
+}
+
+// onServiceUpdate is onService for an updated Service: it also tears down every
+// port the old object was served on and the new one is not (a port removed or
+// renumbered, a changed protocol or ClusterIP, or a Service the proxy no longer
+// serves). The teardowns are sent first, so a NodePort that moves with a
+// renumbered port is being released by the time the new port binds it; the port
+// worker retries a bind that still finds it taken.
+func (w *Watcher) onServiceUpdate(oldObj, obj any) {
+	svc, ok := obj.(*corev1.Service)
+	if !ok {
+		return
+	}
+	w.warnExternalLocal(svc)
+	old, _ := oldObj.(*corev1.Service) // nil has no ports to tear down
+	served := servedKeys(svc)
+	stale := slices.DeleteFunc(servedKeys(old), func(k PortKey) bool { return slices.Contains(served, k) })
+	w.replacePorts(svc, stale)
+}
+
+// replacePorts tears down the stale keys and delivers svc's current ports, as one
+// step under svc's reconcile stripe.
+func (w *Watcher) replacePorts(svc *corev1.Service, stale []PortKey) {
+	func() {
+		mu := w.serviceStripe(svc.Namespace + "/" + svc.Name)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, k := range stale {
+			w.proxy.ReconcileDelete(k)
+		}
+		w.applyService(svc, w.slicesForService(svc.Namespace, svc.Name))
+	}()
+	w.reclaim(stale)
+}
+
+// reclaim reconciles every stored Service that is served on one of the keys just
+// torn down. A ClusterIP released by one Service can already belong to another,
+// and after an informer re-list the new owner's event may have been handled before
+// the old owner's: the teardown then closed the new owner's port. It is called
+// with no stripe held, because the new owner has its own.
+func (w *Watcher) reclaim(torn []PortKey) {
+	if len(torn) == 0 {
+		return
+	}
+	for _, item := range w.informers().svcs.GetStore().List() {
+		svc, ok := item.(*corev1.Service)
+		if !ok {
+			continue
+		}
+		if slices.ContainsFunc(servedKeys(svc), func(k PortKey) bool { return slices.Contains(torn, k) }) {
+			w.reconcileStored(svc.Namespace + "/" + svc.Name)
+		}
+	}
+}
+
+// servedKeys returns the routing-table key of every port the proxy serves for
+// svc; none for a nil or unserved Service (see serviceToVIP).
+func servedKeys(svc *corev1.Service) []PortKey {
+	vip, _, _, ok, _ := serviceToVIP(svc)
+	if !ok {
+		return nil
+	}
+	keys := make([]PortKey, 0, len(vip.Ports))
+	for _, p := range vip.Ports {
+		keys = append(keys, PortKey{ClusterIP: vip.ClusterIP, Port: p.Port, Protocol: defaultProto(p.Protocol)})
+	}
+	return keys
 }
 
 // warnExternalLocal emits a once-per-episode Warn when svc requests
@@ -417,21 +497,62 @@ func (w *Watcher) onServiceDelete(obj any) {
 
 // deleteServicePorts tears down every port svc owned, under its reconcile stripe.
 func (w *Watcher) deleteServicePorts(svc *corev1.Service) {
-	vip, _, _, ok, _ := serviceToVIP(svc)
-	if !ok {
+	w.dropKeys(svc.Namespace+"/"+svc.Name, servedKeys(svc))
+}
+
+// dropKeys tears down keys, which the Service key owned, under its reconcile
+// stripe.
+func (w *Watcher) dropKeys(key string, keys []PortKey) {
+	if len(keys) == 0 {
 		return
 	}
-	// Same stripe as reconcileService: a delete racing a slice-driven recompute
-	// must not be overtaken by that recompute's already-snapshotted backend set.
-	mu := w.serviceStripe(svc.Namespace + "/" + svc.Name)
-	mu.Lock()
-	defer mu.Unlock()
-	for _, p := range vip.Ports {
-		w.proxy.ReconcileDelete(PortKey{
-			ClusterIP: vip.ClusterIP,
-			Port:      p.Port,
-			Protocol:  p.Protocol,
-		})
+	func() {
+		// Same stripe as reconcileService: a delete racing a slice-driven recompute
+		// must not be overtaken by that recompute's already-snapshotted backend set.
+		mu := w.serviceStripe(key)
+		mu.Lock()
+		defer mu.Unlock()
+		for _, k := range keys {
+			w.proxy.ReconcileDelete(k)
+		}
+	}()
+	w.reclaim(keys)
+}
+
+// dropUnexplained tears down every routing-table key whose owning Service, as the
+// informer store holds it now, is gone or not served on that key. The event
+// handlers remove such keys as they arise; this is the backstop for an event that
+// never came, run by an anti-entropy pass that found the store in agreement with
+// the API. Keys installed without a Service name are not the Watcher's and stay.
+func (w *Watcher) dropUnexplained() {
+	if w.proxy == nil {
+		return
+	}
+	for _, st := range w.proxy.VIPStates() {
+		if st.Name == "" {
+			continue
+		}
+		key, owner := st.Key(), st.Namespace+"/"+st.Name
+		if slices.Contains(servedKeys(w.storedService(owner)), key) {
+			continue
+		}
+		w.log.Warn("removing a routed Service port that no Service has", "service", owner, "vip", key.String(), "backends", len(st.Backends))
+		// A Service that took the key over since the read above gets it back: it is
+		// in the store before its own event delivers it, so reclaim sees it.
+		w.dropKeys(owner, []PortKey{key})
+	}
+}
+
+// onSliceUpdate is onSlice for an updated EndpointSlice: when its service-name
+// label changed or went away, the Service the old label named is reconciled too,
+// so it drops the backends it had from the slice.
+func (w *Watcher) onSliceUpdate(oldObj, obj any) {
+	w.onSlice(obj)
+	old, okOld := toSlice(oldObj)
+	sl, ok := toSlice(obj)
+	if okOld && ok && old.Labels[discoveryv1.LabelServiceName] != sl.Labels[discoveryv1.LabelServiceName] {
+		// The store already holds the new object, so this recompute leaves it out.
+		w.onSlice(old)
 	}
 }
 
@@ -446,16 +567,32 @@ func (w *Watcher) onSlice(obj any) {
 	if svcName == "" {
 		return
 	}
-	key := sl.Namespace + "/" + svcName
+	w.reconcileStored(sl.Namespace + "/" + svcName)
+}
+
+// storedService returns the Service the current informer store holds under key
+// ("namespace/name"), or nil.
+func (w *Watcher) storedService(key string) *corev1.Service {
 	item, exists, err := w.informers().svcs.GetStore().GetByKey(key)
 	if err != nil || !exists {
+		return nil
+	}
+	svc, _ := item.(*corev1.Service)
+	return svc
+}
+
+// reconcileStored is reconcileService for the Service the store holds under key,
+// read under the Service's stripe (see reconcileMu). It does nothing when the
+// store has no such Service.
+func (w *Watcher) reconcileStored(key string) {
+	mu := w.serviceStripe(key)
+	mu.Lock()
+	defer mu.Unlock()
+	svc := w.storedService(key)
+	if len(servedKeys(svc)) == 0 {
 		return
 	}
-	svc, ok := item.(*corev1.Service)
-	if !ok {
-		return
-	}
-	w.reconcileService(svc)
+	w.applyService(svc, w.slicesForService(svc.Namespace, svc.Name))
 }
 
 // reconcileService recomputes each port's backend set from the cached

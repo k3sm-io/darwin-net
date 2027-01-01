@@ -229,7 +229,10 @@ func (w *Watcher) runAntiEntropy(ctx context.Context) {
 // (a Warn once per key per episode, Debug while it persists), repairs each
 // diverging Service from the live objects unless the circuit breaker holds, and
 // replaces the informers (at most once per divergence episode, with a backoff)
-// so the store itself converges. It reports whether a divergence was found.
+// so the store itself converges. Without a divergence it compares the routing
+// table's keys with the store instead (dropUnexplained); while there is one, the
+// table may rightly hold live ports the store lacks. It reports whether a
+// divergence was found.
 func (w *Watcher) antiEntropyPass(ctx context.Context) bool {
 	live, err := w.listLive(ctx)
 	if err != nil {
@@ -251,9 +254,10 @@ func (w *Watcher) antiEntropyPass(ctx context.Context) bool {
 		store = storeView(w.informers())
 		divs = w.divergences(live, store)
 	}
-	w.settleRepaired(store, divs)
+	w.settleRepaired(divs)
 	w.endKeyEpisodes(divs)
 	if len(divs) == 0 {
+		w.dropUnexplained()
 		w.endEpisode()
 		return false
 	}
@@ -416,15 +420,13 @@ func rvNewer(a, b string) bool {
 // settleRepaired re-delivers, from the store, every Service last repaired from a
 // live list that no longer diverges, so the table follows the store again (a
 // delete the store observed after the list leaves no repaired backend behind).
-func (w *Watcher) settleRepaired(store serviceView, divs map[string][]Divergence) {
+func (w *Watcher) settleRepaired(divs map[string][]Divergence) {
 	for key := range w.repairedFromLive {
 		if _, still := divs[key]; still {
 			continue
 		}
 		delete(w.repairedFromLive, key)
-		if svc := store.svcs[key]; svc != nil {
-			w.reconcileService(svc)
-		}
+		w.reconcileStored(key)
 	}
 }
 

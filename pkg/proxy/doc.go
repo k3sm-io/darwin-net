@@ -52,7 +52,10 @@ limitations under the License.
 //     Service/EndpointSlice events into Proxy.Reconcile. The per-VIP worker above
 //     serializes delivery, not the recompute that produces what is delivered — the
 //     Watcher's own per-Service stripe lock keeps a stale snapshot from landing on
-//     top of a fresh one.
+//     top of a fresh one. A port that leaves a Service is torn down like a deleted
+//     one: its listener closes, so no new connection is accepted, and its UDP flows
+//     end. TCP connections it already accepted are not closed and run on while the
+//     VIP keeps its alias, which is until the Service's last port closes.
 //
 // # NodePort
 //
