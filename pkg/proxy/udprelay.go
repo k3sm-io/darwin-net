@@ -321,6 +321,10 @@ type udpRelay struct {
 	// start (goroutine-start happens-before) and read-only thereafter.
 	policy *PolicyTable
 
+	// now is the clock of the read loops' log throttle: time.Now, or the owning
+	// Proxy's. Set before start and read-only thereafter.
+	now func() time.Time
+
 	// onBroken, when set, is called once if the VIP socket breaks: the dispatcher
 	// has closed it and is about to return, and the relay must be closed and
 	// replaced. It must not block. Set before start and read-only thereafter.
@@ -373,6 +377,7 @@ func newUDPRelay(conn udpVIPConn, key PortKey, table *RoutingTable, egress egres
 		budget:       budget,
 		log:          log,
 		dial:         dialUDPUpstream,
+		now:          time.Now,
 		flows:        make(map[netip.AddrPort]*udpFlow),
 		perSource:    make(map[netip.Addr]int),
 		done:         make(chan struct{}),
@@ -407,7 +412,7 @@ func (r *udpRelay) dispatch() {
 	defer r.wg.Done()
 	buf := make([]byte, maxUDPDatagram)
 	var lastWarn time.Time
-	retry := acceptRetry{log: r.log, level: slog.LevelWarn}
+	retry := acceptRetry{log: r.log, level: slog.LevelWarn, now: r.now}
 	for {
 		n, client, err := r.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
@@ -623,7 +628,7 @@ func flowKey(client netip.AddrPort) netip.AddrPort {
 func (r *udpRelay) readUpstream(fl *udpFlow) {
 	defer r.wg.Done()
 	buf := make([]byte, maxUDPDatagram)
-	retry := acceptRetry{log: r.log, level: slog.LevelDebug}
+	retry := acceptRetry{log: r.log, level: slog.LevelDebug, now: r.now}
 	for {
 		n, err := fl.upstream.Read(buf)
 		if err != nil {

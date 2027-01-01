@@ -68,7 +68,9 @@ const MaxRelayPorts = 32
 //     by a retry timer. It opens what is missing, closes listeners for ports that
 //     left the set, and retries a failed bind with backoff (the alias may not be up
 //     yet, or the bind may lose a race). A listener whose socket breaks is dropped
-//     by its accept loop, so the pass the same timer runs next opens it again.
+//     by its accept loop, and opened again by a pass after that pod's delay. Every
+//     pass opens whatever is missing, so a generation's kick on purpose reopens it
+//     at once, without waiting out the delay, as does a pass run for another pod.
 //     Binds happen outside the lock, so a slow netd round-trip never stalls retire.
 //
 // # Refusals (fail closed)
@@ -83,7 +85,7 @@ const MaxRelayPorts = 32
 // becomes refused while its lease is unchanged (a second pod claims the lease)
 // closes synchronously too.
 //
-// Locking discipline: mu guards relays, warned, retryAt and closed. A podRelay has
+// Locking discipline: mu guards relays, warned, brokenPods and closed. A podRelay has
 // its own leaf lock (podRelay.mu) for its listeners and connections, taken with or
 // without mu held, never the reverse. mu is a leaf with respect to the routing
 // table: retire is called with the table's writer lock held and never calls back
@@ -99,14 +101,18 @@ type podRelays struct {
 
 	kick chan struct{}
 	// broken wakes run after an accept loop closed and dropped its own listener
-	// because the socket broke. It has a buffer of one.
+	// because the socket broke, and recorded the pod in brokenPods. It has a buffer
+	// of one.
 	broken chan struct{}
 	wg     sync.WaitGroup
 
 	mu     sync.Mutex
 	relays map[netip.Addr]*podRelay
 	warned map[netip.Addr]time.Time
-	closed bool
+	// brokenPods are the published addresses whose broken listeners run has not
+	// scheduled a pass for yet.
+	brokenPods []netip.Addr
+	closed     bool
 }
 
 // podRelay is one vm pod's relay: the listeners on its published address, one per
@@ -193,31 +199,101 @@ func (m *podRelays) run(ctx context.Context) {
 	retry := time.NewTimer(openRetryInitial)
 	retry.Stop()
 	defer retry.Stop()
-	backoff := openRetryInitial
-	var reopen reopenBackoff
+	retries := make(podRetries)
+	pass := func() { retries.attempted(m.reconcile(ctx, m.p.table.load()), m.p.now()) }
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-m.broken:
-			retry.Reset(reopen.next(m.p.now()))
-			continue
+			for _, pod := range m.takeBroken() {
+				retries.schedule(pod, m.p.now())
+			}
 		case <-m.kick:
+			pass()
 		case <-retry.C:
+			pass()
 		}
-		if m.reconcile(ctx, m.p.table.load()) {
-			backoff = openRetryInitial
+		if at, ok := retries.earliest(); ok {
+			retry.Reset(at.Sub(m.p.now()))
+		} else {
 			retry.Stop()
-			continue
 		}
-		retry.Reset(backoff)
-		backoff = min(2*backoff, openRetryMax)
 	}
 }
 
-// reconcile drives the relay set to the one generation s describes and reports
-// whether every listener it wanted is open.
-func (m *podRelays) reconcile(ctx context.Context, s *routingSnapshot) bool {
+// reportBroken has run reopen the relay listener of pod that broke.
+func (m *podRelays) reportBroken(pod netip.Addr) {
+	m.mu.Lock()
+	m.brokenPods = append(m.brokenPods, pod)
+	m.mu.Unlock()
+	signal(m.broken)
+}
+
+// takeBroken returns the pods reported since the last call.
+func (m *podRelays) takeBroken() []netip.Addr {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pods := m.brokenPods
+	m.brokenPods = nil
+	return pods
+}
+
+// podRetries is when run must next try to open each pod's missing listeners, keyed
+// by published address. Each pod has its own back-off, so no pod's failures delay
+// another. It belongs to run's goroutine.
+type podRetries map[netip.Addr]*podRetry
+
+// podRetry is one pod's back-off and its next attempt, zero when none is needed.
+type podRetry struct {
+	reopenBackoff
+	due time.Time
+}
+
+// schedule plans the next attempt for pod, whose listener broke or could not be
+// bound at now. An attempt that is still to come stays where it is.
+func (r podRetries) schedule(pod netip.Addr, now time.Time) {
+	e := r[pod]
+	if e == nil {
+		e = &podRetry{}
+		r[pod] = e
+	}
+	if !e.due.After(now) {
+		e.due = now.Add(e.next(now))
+	}
+}
+
+// attempted records a pass that ended at now: every pod is done but those in
+// failed. It forgets a pod once its back-off would start over anyway.
+func (r podRetries) attempted(failed []netip.Addr, now time.Time) {
+	for pod, e := range r {
+		if slices.Contains(failed, pod) {
+			continue
+		}
+		e.due = time.Time{}
+		if now.Sub(e.last) > 2*openRetryMax {
+			delete(r, pod)
+		}
+	}
+	for _, pod := range failed {
+		r.schedule(pod, now)
+	}
+}
+
+// earliest returns the first attempt due, and false when there is none.
+func (r podRetries) earliest() (time.Time, bool) {
+	var first time.Time
+	for _, e := range r {
+		if !e.due.IsZero() && (first.IsZero() || e.due.Before(first)) {
+			first = e.due
+		}
+	}
+	return first, !first.IsZero()
+}
+
+// reconcile drives the relay set to the one generation s describes and returns the
+// pods that still miss a listener it wanted, once per listener.
+func (m *podRelays) reconcile(ctx context.Context, s *routingSnapshot) []netip.Addr {
 	want := m.plan(s)
 
 	type bindJob struct {
@@ -231,7 +307,7 @@ func (m *podRelays) reconcile(ctx context.Context, s *routingSnapshot) bool {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return true
+		return nil
 	}
 	if m.p.table.load().transportGen != s.transportGen {
 		// A newer transport generation was stored after s was loaded, and its
@@ -239,7 +315,7 @@ func (m *podRelays) reconcile(ctx context.Context, s *routingSnapshot) bool {
 		// a pod the caller has dropped. The newer generation kicked this goroutine,
 		// so the next pass applies it.
 		m.mu.Unlock()
-		return true
+		return nil
 	}
 	for pub, r := range m.relays {
 		if pl, ok := want[pub]; !ok || pl.live != r.live {
@@ -264,14 +340,14 @@ func (m *podRelays) reconcile(ctx context.Context, s *routingSnapshot) bool {
 		m.p.logger().Info("vm pod relay closed", "pod", r.published.String(), "live", r.live.String())
 	}
 
-	ok := true
+	var failed []netip.Addr
 	for _, j := range jobs {
 		if err := m.open(ctx, j.r, j.port); err != nil {
-			ok = false
+			failed = append(failed, j.r.published)
 			m.p.logger().Warn("vm pod relay: bind the published address; retrying", "pod", j.r.published.String(), "port", j.port, "err", err)
 		}
 	}
-	return ok
+	return failed
 }
 
 // plan validates s's overrides and returns the relay each admitted pod should
@@ -374,7 +450,7 @@ func (m *podRelays) open(ctx context.Context, r *podRelay, port uint16) error {
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", ap, err)
 	}
-	ln := tcpseg.WrapListener(newRetryListener(raw, m.p.logger()))
+	ln := tcpseg.WrapListener(newRetryListener(raw, m.p.logger(), m.p.now))
 	if !r.addListener(port, ln) {
 		_ = ln.Close()
 		return nil
@@ -394,7 +470,7 @@ func (m *podRelays) serve(r *podRelay, ln net.Listener, port uint16) {
 		if err != nil {
 			if m.p.acceptFailed(ln, err) {
 				r.dropListener(port, ln)
-				signal(m.broken)
+				m.reportBroken(r.published)
 			}
 			return
 		}

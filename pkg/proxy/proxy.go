@@ -406,7 +406,7 @@ func New(table *RoutingTable, opts ...Option) *Proxy {
 		if err != nil {
 			return nil, err
 		}
-		return newRetryListener(ln, p.logger()), nil
+		return newRetryListener(ln, p.logger(), p.now), nil
 	})
 	// An option cannot leave the aggregate invalid (WithClusterPodCIDR ignores an
 	// invalid prefix), but a zero-value Proxy assembled another way could: restore
@@ -838,9 +838,10 @@ func (p *Proxy) removeWorker(w *portWorker, received uint64) bool {
 // runWorker is the per-VIP serialized reconcile loop. It is the only goroutine
 // permitted to open key's listeners or to close them on purpose.
 //
-// An accept loop whose socket breaks closes it and signals this loop (see
-// listener.failed), which reopens that socket through the same retry timer, after
-// a reopenBackoff delay. The port's other sockets stay open.
+// An accept loop whose socket breaks closes it and tells this loop (see
+// listener.failed and nodePortGroup.broken), which reopens that socket through the
+// same retry timer, after a reopenBackoff delay of its own. The port's other
+// sockets stay open, the NodePort's other addresses included.
 //
 // The nodePort is not part of key, so this loop is also what notices that it
 // changed: the old NodePort listeners are closed and the new ones opened, while
@@ -849,7 +850,10 @@ func (p *Proxy) removeWorker(w *portWorker, received uint64) bool {
 // A failed open is retried here on its own timer (openRetryInitial..openRetryMax),
 // not left to the next informer event: an event may never come, and a Service whose
 // sockets are unbound serves nothing. The retry re-uses the last desired port, so it
-// converges on the current desired state; an event arriving mid-backoff supersedes it.
+// converges on the current desired state; an event arriving mid-backoff supersedes it,
+// and on purpose opens what is missing at once, a broken socket included, without
+// waiting out the delay: the event may be the change that makes the bind work, and
+// the delay only has to keep a socket that breaks by itself from spinning.
 func (p *Proxy) runWorker(w *portWorker) {
 	defer close(w.done)
 	var ln *listener
@@ -865,7 +869,9 @@ func (p *Proxy) runWorker(w *portWorker) {
 	backoff := openRetryInitial
 	// desired is the port the last event asked for, nil after a delete.
 	var desired *netv1.ServicePort
-	var reopen reopenBackoff
+	// reopens spaces the reopening of each socket that broke, keyed by NodePort bind
+	// address, or "" for the ClusterIP socket.
+	reopens := make(map[string]*reopenBackoff)
 	// received counts the events read from w.ch; deleted is true while the last
 	// desired state was a delete, so the worker owns no socket and should exit.
 	var received uint64
@@ -873,11 +879,25 @@ func (p *Proxy) runWorker(w *portWorker) {
 	retry := time.NewTimer(openRetryInitial)
 	retry.Stop() // armed only after a failed open (Go 1.23+ Stop admits no stale fire)
 	defer retry.Stop()
+	// due is when retry fires, zero while it is stopped. arm never moves it later,
+	// so one socket's delay cannot push out another's.
+	var due time.Time
+	arm := func(d time.Duration) {
+		if at := p.now().Add(d); due.IsZero() || at.Before(due) {
+			due = at
+			retry.Reset(d)
+		}
+	}
+	disarm := func() {
+		due = time.Time{}
+		retry.Stop()
+	}
 
 	// open brings the listeners to port's desired state, arming the retry timer on
 	// failure; it does nothing when they are there already. It is called only from
 	// this goroutine, so it may close over ln/pending/backoff.
 	open := func(port *netv1.ServicePort) {
+		disarm() // everything missing is tried now
 		var err error
 		if ln == nil {
 			ln, err = p.openListener(w.key, port) // nil on error
@@ -887,33 +907,42 @@ func (p *Proxy) runWorker(w *portWorker) {
 		if err != nil {
 			p.log.Error("open service listener; retrying", "vip", w.key.String(), "retry-in", backoff, "err", err)
 			pending = port
-			retry.Reset(backoff)
+			arm(backoff)
 			backoff = min(2*backoff, openRetryMax)
 			return
 		}
 		pending = nil
-		retry.Stop()
 		backoff = openRetryInitial
 	}
-	reopenLater := func() {
+	reopenLater := func(socket string) {
+		b := reopens[socket]
+		if b == nil {
+			b = new(reopenBackoff)
+			reopens[socket] = b
+		}
 		pending = desired
-		retry.Reset(reopen.next(p.now()))
+		arm(b.next(p.now()))
 	}
 
 	for {
-		var failed, nodePortFailed <-chan struct{} // nil, so never ready, without a listener
+		// Both stay nil, so never ready, without the listeners they report on.
+		var failed <-chan struct{}
+		var nodePortBroken <-chan string
 		if ln != nil {
-			failed, nodePortFailed = ln.failed, ln.nodePortFailed
+			failed = ln.failed
+			if ln.nodePorts != nil {
+				nodePortBroken = ln.nodePorts.broken
+			}
 		}
 		select {
 		case <-w.stop:
 			return
 		case <-failed:
 			ln.closeClusterIP()
-			reopenLater()
-		case <-nodePortFailed:
-			ln.closeNodePorts()
-			reopenLater()
+			reopenLater("")
+		case addr := <-nodePortBroken:
+			ln.nodePortDown = true
+			reopenLater(addr)
 		case <-retry.C:
 			if pending != nil {
 				open(pending)
@@ -933,7 +962,8 @@ func (p *Proxy) runWorker(w *portWorker) {
 					ln = nil
 				}
 				pending, desired = nil, nil
-				retry.Stop()
+				disarm()
+				clear(reopens)
 				backoff = openRetryInitial
 				p.table.Delete(w.key)
 				w.nodePort.Store(0)
@@ -987,21 +1017,22 @@ func (p *Proxy) openListener(key PortKey, port *netv1.ServicePort) (*listener, e
 }
 
 // syncListener brings an open l to port's desired state: it reopens the ClusterIP
-// socket if that broke, then syncs the NodePort listeners. Only l's worker may
-// call it.
+// socket if that broke, and syncs the NodePort listeners whether or not that
+// worked. Only l's worker may call it.
 func (p *Proxy) syncListener(l *listener, port *netv1.ServicePort) error {
+	var err error
 	if l.clusterIP == nil && l.udp == nil {
-		if err := p.reopenClusterIP(l, port); err != nil {
-			return err
-		}
+		err = p.reopenClusterIP(l, port)
 	}
-	return p.syncNodePort(l, port)
+	return errors.Join(err, p.syncNodePort(l, port))
 }
 
-// reopenClusterIP binds l's ClusterIP socket again. It ensures the alias once
-// more, in case its loss is what broke the socket. l still has its own hold on the
-// alias, so releasing the second one never removes the address, which connections
-// accepted earlier still use.
+// reopenClusterIP binds l's ClusterIP socket again. It ensures the alias once more
+// first. That restores an alias removed behind the proxy's back only with the netd
+// manager; the direct manager answers from its own record and returns early, so the
+// bind then fails and is retried. l still has its own hold on the alias, so
+// releasing the second one never removes the address, which connections accepted
+// earlier still use.
 func (p *Proxy) reopenClusterIP(l *listener, port *netv1.ServicePort) error {
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
@@ -1042,6 +1073,7 @@ func (p *Proxy) bindClusterIP(ctx context.Context, l *listener, port *netv1.Serv
 		// before start so the dispatcher's read is covered by the goroutine-start
 		// happens-before; nil means policy-free.
 		relay.policy = p.policy
+		relay.now = p.now
 		relay.onBroken = func() { signal(l.failed) }
 		relay.start()
 		l.udp = relay
@@ -1062,7 +1094,7 @@ func (p *Proxy) bindClusterIP(ctx context.Context, l *listener, port *netv1.Serv
 	}
 	// The proxy's replies to a client pod ride the accepted connection, which was
 	// negotiated over lo0 like the backend side: clamp its segment size too.
-	cl := tcpseg.WrapListener(newRetryListener(rawCL, p.logger()))
+	cl := tcpseg.WrapListener(newRetryListener(rawCL, p.logger(), p.now))
 	l.clusterIP = cl
 	go func() {
 		if p.serve(cl, key, internalListener) {
@@ -1075,8 +1107,10 @@ func (p *Proxy) bindClusterIP(ctx context.Context, l *listener, port *netv1.Serv
 // syncNodePort makes l's NodePort listeners the ones port asks for. When the
 // nodePort differs from the open one it closes the old listeners first, so a
 // withdrawn NodePort is gone even if the new one cannot be bound yet; connections
-// they accepted keep running. On an error l has no NodePort listener. Only l's
-// worker may call it.
+// they accepted keep running. When it is the same and an address of it broke, only
+// the missing addresses are bound again (see nodePortGroup.reopen). On an error l
+// has no NodePort listener, or lacks the addresses that could not be reopened. Only
+// l's worker may call it.
 //
 // NodePort listeners load-balance to ALL Ready backends via the external scope
 // (externalTrafficPolicy: Cluster — PickStickyCluster ignores
@@ -1092,6 +1126,13 @@ func (p *Proxy) syncNodePort(l *listener, port *netv1.ServicePort) error {
 		have = l.nodePorts.port
 	}
 	if have == port.NodePort {
+		if !l.nodePortDown {
+			return nil
+		}
+		if err := l.nodePorts.reopen(); err != nil {
+			return err
+		}
+		l.nodePortDown = false
 		return nil
 	}
 	l.closeNodePorts()
@@ -1099,16 +1140,11 @@ func (p *Proxy) syncNodePort(l *listener, port *netv1.ServicePort) error {
 		return nil
 	}
 	key := l.key
-	failed := make(chan struct{}, 1)
-	g, err := p.np.open(port.NodePort, func(nl net.Listener) {
-		if p.serve(nl, key, externalListener) {
-			signal(failed)
-		}
-	})
+	g, err := p.np.open(port.NodePort, func(nl net.Listener) bool { return p.serve(nl, key, externalListener) })
 	if err != nil {
 		return err
 	}
-	l.nodePorts, l.nodePortFailed = g, failed
+	l.nodePorts = g
 	return nil
 }
 
@@ -1317,11 +1353,10 @@ type listener struct {
 	// reader goroutines.
 	udp *udpRelay
 	// failed receives when the ClusterIP socket (clusterIP or udp) broke and its
-	// loop ended, and nodePortFailed when a listener of nodePorts did. Both have a
-	// buffer of one. nodePortFailed is made per group, so a closed group cannot
-	// signal for its successor; it is nil without a NodePort.
-	failed         chan struct{}
-	nodePortFailed chan struct{}
+	// loop ended. It has a buffer of one.
+	failed chan struct{}
+	// nodePortDown is set while nodePorts may lack an address whose listener broke.
+	nodePortDown bool
 
 	alias   aliasManager
 	aliasIP netip.Addr
@@ -1359,7 +1394,7 @@ func (l *listener) closeClusterIP() {
 // closeNodePorts closes the NodePort listeners, if there are any.
 func (l *listener) closeNodePorts() {
 	l.nodePorts.close()
-	l.nodePorts, l.nodePortFailed = nil, nil
+	l.nodePorts, l.nodePortDown = nil, false
 }
 
 // isExemptVIP reports whether addr is an infra VIP a node-local binder owns (set

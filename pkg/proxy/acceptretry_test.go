@@ -69,7 +69,7 @@ func TestRetryListenerCloseEndsTheBackoff(t *testing.T) {
 			fakeListener: newFakeListener("tcp4", loopClusterAddr),
 			script:       repeatErr(acceptErr(syscall.EMFILE), 1000),
 		}
-		l := newRetryListener(raw, slog.New(slog.DiscardHandler))
+		l := newRetryListener(raw, slog.New(slog.DiscardHandler), time.Now)
 		done := make(chan error, 1)
 		go func() {
 			_, err := l.Accept()

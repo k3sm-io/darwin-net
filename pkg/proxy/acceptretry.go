@@ -35,6 +35,11 @@ const (
 	acceptRetryMax     = time.Second
 )
 
+// acceptWarnInterval throttles the temporary-error line of one socket: the first
+// error is logged at once, then at most one line per interval while errors go on,
+// whether or not accepts succeed in between.
+const acceptWarnInterval = 10 * time.Second
+
 // temporaryErrnos are the accept errors that say nothing about the listening
 // socket: the process, the host or one aborted connection ran out of something,
 // and a later attempt on the same socket can succeed.
@@ -53,21 +58,28 @@ func temporaryAcceptError(err error) bool {
 }
 
 // acceptRetry decides what an accept or read loop does with an error, and holds
-// the back-off of the current burst of temporary ones. It belongs to one loop and
+// the back-off and the log throttle for temporary ones. It belongs to one loop and
 // is not safe for concurrent use.
 type acceptRetry struct {
 	log *slog.Logger
-	// level is the level of the one line a burst logs.
+	// level is the level temporary errors are logged at.
 	level slog.Level
-	// delay is the last wait of the current burst, 0 outside one.
+	// now is the clock the throttle reads.
+	now func() time.Time
+	// delay is the last back-off wait, 0 after a success.
 	delay time.Duration
+	// lastLog is when the last line was logged, and unlogged how many temporary
+	// errors came after it.
+	lastLog  time.Time
+	unlogged int
 }
 
 // check handles one error from the socket at addr. It returns nil when the loop
 // must try again, after the back-off has passed; net.ErrClosed when the socket
 // was closed on purpose, which closed being closed also says and which ends a
-// wait at once; and err itself when the socket is broken. Only the first
-// temporary error of a burst is logged.
+// wait at once; and err itself when the socket is broken. Temporary errors
+// are logged at most once per acceptWarnInterval, with how many there were since
+// the previous line.
 func (r *acceptRetry) check(err error, addr net.Addr, closed <-chan struct{}) error {
 	select {
 	case <-closed:
@@ -80,12 +92,12 @@ func (r *acceptRetry) check(err error, addr net.Addr, closed <-chan struct{}) er
 	if !temporaryAcceptError(err) {
 		return err
 	}
-	if r.delay == 0 {
-		r.delay = acceptRetryInitial
-		r.log.Log(context.Background(), r.level, "temporary accept or read error; retrying with back-off", "addr", addr.String(), "err", err)
-	} else {
-		r.delay = min(2*r.delay, acceptRetryMax)
+	r.unlogged++
+	if now := r.now(); r.lastLog.IsZero() || now.Sub(r.lastLog) >= acceptWarnInterval {
+		r.log.Log(context.Background(), r.level, "temporary accept or read error; retrying with back-off", "addr", addr.String(), "errors", r.unlogged, "err", err)
+		r.lastLog, r.unlogged = now, 0
 	}
+	r.delay = min(max(2*r.delay, acceptRetryInitial), acceptRetryMax)
 	t := time.NewTimer(r.delay)
 	defer t.Stop()
 	select {
@@ -96,7 +108,7 @@ func (r *acceptRetry) check(err error, addr net.Addr, closed <-chan struct{}) er
 	}
 }
 
-// succeeded ends the current burst.
+// succeeded starts the back-off over. It leaves the log throttle alone.
 func (r *acceptRetry) succeeded() { r.delay = 0 }
 
 // retryListener is a net.Listener whose Accept retries temporary errors instead
@@ -113,11 +125,11 @@ type retryListener struct {
 	once   sync.Once
 }
 
-// newRetryListener wraps ln, logging through log.
-func newRetryListener(ln net.Listener, log *slog.Logger) *retryListener {
+// newRetryListener wraps ln, logging through log and throttling by now.
+func newRetryListener(ln net.Listener, log *slog.Logger, now func() time.Time) *retryListener {
 	return &retryListener{
 		Listener: ln,
-		retry:    acceptRetry{log: log, level: slog.LevelWarn},
+		retry:    acceptRetry{log: log, level: slog.LevelWarn, now: now},
 		closed:   make(chan struct{}),
 	}
 }
